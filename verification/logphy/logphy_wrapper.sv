@@ -1,4 +1,5 @@
 module logphy_wrapper (
+    logphy_reset_if        reset_control,
     ucie_rdi_if            rdi,
     logical_phy_control_if ctrl,
     logical_phy_status_if  status,
@@ -7,7 +8,7 @@ module logphy_wrapper (
   LogicalPhy dut (
       // DUT clock and reset
       .clock(ctrl.clock),
-      .reset(ctrl.reset),
+      .reset(reset_control.reset),
 
       // RDI
       .io_rdi_lclk(rdi.lclk),

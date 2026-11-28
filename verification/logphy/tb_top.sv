@@ -2,21 +2,17 @@ module tb_top;
   timeunit 1ns; timeprecision 1ps;
 
   logic clock = 1'b0;
-  logic reset = 1'b1;
 
   always #5ns clock = ~clock;
 
-  // Create the four interface instances.
-  ucie_rdi_if rdi (
-      .reset(reset),
-      .lclk (clock)
-  );
+  logphy_reset_if reset_control();
+  logical_phy_control_if ctrl (.clock(clock));
+  ucie_rdi_if rdi (.reset(reset_control.reset), .lclk(clock));
+  logical_phy_status_if status (.clock(clock));
+  logical_phy_analog_if analog (.clock(clock));
 
-  logical_phy_control_if ctrl (.clock(clock), .reset(reset));
-  logical_phy_status_if status (.clock(clock), .reset(reset));
-  logical_phy_analog_if analog (.clock(clock), .reset(reset));
-
-  logphy_wrapper dut (.rdi(rdi), .ctrl(ctrl), .status(status), .analog(analog));
+  logphy_wrapper dut (.reset_control(reset_control), .rdi(rdi), .ctrl(ctrl),
+                      .status(status), .analog(analog));
   logphy_assertions rdi_assertions (.rdi(rdi), .lt_state(status.training.ltState));
 
   task automatic drive_rdi_idle();
@@ -97,10 +93,10 @@ module tb_top;
     randomize_ctrl_inputs();
 
     // trigger reset
-    reset = 1'b1;
+    reset_control.reset = 1'b1;
     @(posedge clock);
     @(negedge clock);
-    reset = 1'b0;
+    reset_control.reset = 1'b0;
     @(posedge clock);
     @(negedge clock);
   endtask

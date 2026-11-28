@@ -1,4 +1,10 @@
+// --------------------------------------------------------
 // LOGPHY_FORMAL omits the simulation clocking views while retaining raw signals.
+// --------------------------------------------------------
+interface logphy_reset_if;
+    logic reset = 1'b1;
+endinterface
+
 // --------------------------------------------------------
 // Adapter <> LogPHY Interface (DUT prefix: io_rdi_)
 // --------------------------------------------------------
@@ -7,7 +13,6 @@ interface ucie_rdi_if #(
     parameter int unsigned NC = 32,
     parameter int unsigned SPEEDMODE_WIDTH = 4
 ) (
-    // Reset and RDI clock
     input logic reset,
     input logic lclk
 );
@@ -137,7 +142,7 @@ interface ucie_rdi_if #(
 endinterface
 
 // System control inputs (io_ctrl_*).
-interface logical_phy_control_if (input logic clock, reset);
+interface logical_phy_control_if (input logic clock);
 
     // Link training, runtime control, and repair requests.
     struct packed {
@@ -182,13 +187,11 @@ interface logical_phy_control_if (input logic clock, reset);
 `ifndef LOGPHY_FORMAL
     clocking logical_phy_cb @(posedge clock);
         default input #1step output #1step;
-        input reset;
         input link_control, local_params, training_params;
     endclocking
 
     clocking system_control_cb @(posedge clock);
         default input #1step output #1step;
-        input reset;
         output link_control, local_params, training_params;
     endclocking
 
@@ -198,7 +201,7 @@ interface logical_phy_control_if (input logic clock, reset);
 endinterface
 
 // Logical PHY status outputs (io_status_*).
-interface logical_phy_status_if (input logic clock, reset);
+interface logical_phy_status_if (input logic clock);
 
     // Training stage, substate, and errors.
     struct packed {
@@ -249,13 +252,11 @@ interface logical_phy_status_if (input logic clock, reset);
 `ifndef LOGPHY_FORMAL
     clocking logical_phy_cb @(posedge clock);
         default input #1step output #1step;
-        input reset;
         output training, negotiated_params, link, sideband;
     endclocking
 
     clocking system_status_cb @(posedge clock);
         default input #1step output #1step;
-        input reset;
         input training, negotiated_params, link, sideband;
     endclocking
 
@@ -265,7 +266,7 @@ interface logical_phy_status_if (input logic clock, reset);
 endinterface
 
 // Logical PHY to Electrical PHY and link-partner model (io_analog_*).
-interface logical_phy_analog_if (input logic clock, reset);
+interface logical_phy_analog_if (input logic clock);
 
     // Mainband ready signals are driven by the receiver of each beat.
     logic mainband_tx_ready;
@@ -335,21 +336,18 @@ interface logical_phy_analog_if (input logic clock, reset);
 `ifndef LOGPHY_FORMAL
     clocking logical_phy_cb @(posedge clock);
         default input #1step output #1step;
-        input reset;
         input mainband_tx_ready, mainband_rx, status, sideband_rx;
         output mainband_rx_ready, mainband_tx, ctrl, sideband_tx;
     endclocking
 
     clocking electrical_phy_cb @(posedge clock);
         default input #1step output #1step;
-        input reset;
         input mainband_rx_ready, mainband_tx, ctrl;
         output mainband_tx_ready, mainband_rx, status;
     endclocking
 
     clocking remote_partner_cb @(posedge clock);
         default input #1step output #1step;
-        input reset;
         input sideband_tx;
         output sideband_rx;
     endclocking
