@@ -1,4 +1,3 @@
-// LOGPHY_FORMAL omits the simulation clocking views while retaining raw signals.
 // --------------------------------------------------------
 // Adapter <> LogPHY Interface (DUT prefix: io_rdi_)
 // --------------------------------------------------------
@@ -58,7 +57,6 @@ interface ucie_rdi_if #(
     logic          lp_cfg_vld;
     logic          lp_cfg_crd;
 
-`ifndef LOGPHY_FORMAL
     clocking logical_phy_cb @(posedge lclk);
         default input #1step output #1step;
         input reset;
@@ -132,7 +130,6 @@ interface ucie_rdi_if #(
     modport logical_phy (clocking logical_phy_cb);
 
     modport adapter (clocking adapter_cb);
-`endif
 
 endinterface
 
@@ -190,7 +187,6 @@ interface logical_phy_afe_if (input logic reset, clock);
     logic                ctrl_doElectricalIdleRx;
 
     // Clocking blocks use the testbench clock for the parallel AFE signals.
-`ifndef LOGPHY_FORMAL
     clocking logical_phy_cb @(posedge clock);
         default input #1step output #1step;
         input reset;
@@ -270,7 +266,6 @@ interface logical_phy_afe_if (input logic reset, clock);
     modport logical_phy (clocking logical_phy_cb);
 
     modport electrical_phy (clocking electrical_phy_cb);
-`endif
 
 endinterface
 
@@ -291,7 +286,6 @@ interface logical_phy_sideband_if (input logic reset, clock);
     logic          sidebandLink_out_fwClockD1;
 
     // Clocking blocks use the testbench clock for the parallel sideband signals.
-`ifndef LOGPHY_FORMAL
     clocking logical_phy_cb @(posedge clock);
         default input #1step output #1step;
         input reset;
@@ -319,7 +313,6 @@ interface logical_phy_sideband_if (input logic reset, clock);
     modport logical_phy (clocking logical_phy_cb);
 
     modport remote_partner (clocking remote_partner_cb);
-`endif
 
 endinterface
 
@@ -406,7 +399,6 @@ interface logical_phy_control_if (input logic clock, reset);
     logic [4:0]    status_sideband_sbFirstFaultOpcode;
     logic [63:0]   status_sideband_sbFirstFaultHeader;
 
-`ifndef LOGPHY_FORMAL
     clocking logical_phy_cb @(posedge clock);
         default input #1step output #1step;
         input reset;
@@ -536,6 +528,5 @@ interface logical_phy_control_if (input logic clock, reset);
     modport logical_phy (clocking logical_phy_cb);
 
     modport system_control (clocking system_control_cb);
-`endif
 
 endinterface
