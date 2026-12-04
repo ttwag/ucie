@@ -138,6 +138,13 @@ module tb_top;
   endtask
 
   initial begin
+    if ($test$plusargs("dump_waves")) begin
+      $dumpfile("logphy.vcd");
+      $dumpvars(0, tb_top);
+    end
+  end
+
+  initial begin
     reset_dut();
     test_rdi_wake_with_clocks_ready();
     $display("PASS: LogPHY tests");

@@ -76,6 +76,7 @@ target/
 xrun.history
 xrun.log
 xcelium.d/
+build/
 
 out/
 .metals/
