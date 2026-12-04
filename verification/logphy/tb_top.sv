@@ -29,7 +29,10 @@ module tb_top;
   );
 
   logphy_wrapper dut (.*);
-  logphy_assertions rdi_assertions (.rdi(rdi), .lt_state(ctrl.status_ltState));
+  logphy_assertions rdi_assertions (
+      .rdi(rdi),
+      .lt_state(ctrl.status_ltState)
+  );
 
   task automatic drive_rdi_idle();
     rdi.lp_irdy = 'b0;
