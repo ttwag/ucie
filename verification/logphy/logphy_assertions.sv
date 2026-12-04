@@ -50,24 +50,24 @@ module logphy_assertions (
   // PHY → Adapter: pl_valid, pl_data
 
   // Keep the LinkError-to-Reset cleanup window open until lp_irdy goes low.
-  logic reset_drain_allowed;
+  logic lp_irdy_reset_exception_active;
   always_ff @(posedge rdi.lclk) begin
-    if (rdi.reset) reset_drain_allowed <= 1'b0;
+    if (rdi.reset) lp_irdy_reset_exception_active <= 1'b0;
     else if (rdi.pl_state_sts != RDI_RESET)
-      reset_drain_allowed <= rdi.pl_state_sts == RDI_LINKERROR;
-    else if (!rdi.lp_irdy) reset_drain_allowed <= 1'b0;
+      lp_irdy_reset_exception_active <= rdi.pl_state_sts == RDI_LINKERROR;
+    else if (!rdi.lp_irdy) lp_irdy_reset_exception_active <= 1'b0;
   end
 
   // Group 1.1
   // §10.1, Table 10-1, lp_irdy
-  assert_tx_idle_in_reset :
+  assert_lp_irdy_low_in_reset :
   assert property (disable iff (rdi.reset)
-        rdi.pl_state_sts == RDI_RESET && !reset_drain_allowed |-> !rdi.lp_irdy)
+        rdi.pl_state_sts == RDI_RESET && !lp_irdy_reset_exception_active |-> !rdi.lp_irdy)
   else $fatal(1, "Group 1.1: lp_irdy asserted in Reset outside the LinkError cleanup window");
 
   // Group 1.2
   // §10.1, Table 10-1, lp_irdy
-  assert_tx_reset_drain_completes :
+  assert_lp_irdy_eventually_low_after_linkerror_to_reset :
   assert property (disable iff (rdi.reset) $past(
       rdi.pl_state_sts
   ) == RDI_LINKERROR && rdi.pl_state_sts == RDI_RESET &&
@@ -77,14 +77,14 @@ module logphy_assertions (
   // Group 1.3
   // §10.1, Table 10-1, lp_irdy
   // §10.1.4
-  assert_tx_valid_has_initiator_ready :
+  assert_lp_irdy_high_when_lp_valid_high :
   assert property (disable iff (rdi.reset) rdi.lp_valid |-> rdi.lp_irdy)
   else $fatal(1, "Group 1.3: Adapter asserted lp_valid to send data without lp_irdy");
 
   // Group 1.4 — LogPHY output check.
   // §10.1, Table 10-1, pl_trdy
   // §10.3.3.7
-  assert_tx_ready_state :
+  assert_pl_trdy_only_in_allowed_states :
   assert property (disable iff (rdi.reset) rdi.pl_trdy |->
         rdi.pl_state_sts == RDI_ACTIVE ||
         (rdi.pl_state_sts == RDI_LINKERROR && (rdi.pl_stallreq || rdi.lp_stallack)))
@@ -92,7 +92,7 @@ module logphy_assertions (
 
   // Group 1.5
   // §10.1, Table 10-1, pl_trdy
-  assert_tx_payload_known :
+  assert_lp_data_known_on_transfer :
   assert property (disable iff (rdi.reset)
         rdi.lp_irdy && rdi.lp_valid && rdi.pl_trdy |-> !$isunknown(
       rdi.lp_data
@@ -101,7 +101,7 @@ module logphy_assertions (
 
   // Group 1.6 — LogPHY output check.
   // §10.1, Table 10-1, pl_error
-  assert_rx_payload_known :
+  assert_pl_data_known_on_no_error_beat :
   assert property (disable iff (rdi.reset) rdi.pl_valid && !rdi.pl_error |-> !$isunknown(
       rdi.pl_data
   ))
