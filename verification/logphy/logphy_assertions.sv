@@ -27,7 +27,7 @@ module logphy_assertions (
   endclocking
 
   // §10.1.1. The tested configuration resets both clock-gating requests to zero.
-  // pl_lnk_cfg describes the operating width in Active and Retrain.
+  // pl_lnk_cfg describes the operating width in Active and Retrain, so it's ignored in this rdi reset assertion.
 
   // Group 0.1
   assert_reset_exit :
