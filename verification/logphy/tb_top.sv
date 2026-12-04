@@ -112,12 +112,9 @@ module tb_top;
     randomize_ctrl_inputs();
 
     // trigger reset
-    reset = 1'b1;
-    @(posedge clock);
+    repeat (2) @(posedge clock);
     @(negedge clock);
     reset = 1'b0;
-    @(posedge clock);
-    @(negedge clock);
   endtask
 
   task automatic test_rdi_wake_with_clocks_ready();
