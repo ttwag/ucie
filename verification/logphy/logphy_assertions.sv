@@ -1,4 +1,5 @@
-// UCIe 3.0 Table 10-1. This testbench uses lclk for both mainband and sideband.
+// These assertions are based on the UCIe 3.0 Specification.
+// Both mainband and sideband assertions are sampled on lclk.
 module logphy_assertions (
     ucie_rdi_if rdi,
     input logic [3:0] lt_state
@@ -26,10 +27,10 @@ module logphy_assertions (
   default clocking rdi_clock @(posedge rdi.lclk);
   endclocking
 
-  // §10.1.1. The tested configuration resets both clock-gating requests to zero.
-  // pl_lnk_cfg describes the operating width in Active and Retrain, so it's ignored in this rdi reset assertion.
-
   // Group 0.1
+  // §10.1.1.
+  // The tested configuration resets both clock-gating requests to zero.
+  // pl_lnk_cfg describes the operating width in Active and Retrain, so it's ignored in this rdi reset assertion.
   assert_reset_exit :
   assert property ($fell(
       rdi.reset
@@ -44,6 +45,10 @@ module logphy_assertions (
   // --------------------------------------------------------
   // Group 1: Mainband data transfer
   // --------------------------------------------------------
+  // Assertions on core RDI mainband data transfer signals
+  // Adapter → PHY: lp_irdy, lp_valid, lp_data, and pl_trdy
+  // PHY → Adapter: pl_valid, pl_data
+
   // Keep the LinkError-to-Reset cleanup window open until lp_irdy goes low.
   logic reset_drain_allowed;
   always_ff @(posedge rdi.lclk) begin
@@ -54,12 +59,14 @@ module logphy_assertions (
   end
 
   // Group 1.1
+  // §10.1, Table 10-1, lp_irdy
   assert_tx_idle_in_reset :
   assert property (disable iff (rdi.reset)
         rdi.pl_state_sts == RDI_RESET && !reset_drain_allowed |-> !rdi.lp_irdy)
   else $fatal(1, "Group 1.1: lp_irdy asserted in Reset outside the LinkError cleanup window");
 
   // Group 1.2
+  // §10.1, Table 10-1, lp_irdy
   assert_tx_reset_drain_completes :
   assert property (disable iff (rdi.reset) $past(
       rdi.pl_state_sts
@@ -68,11 +75,15 @@ module logphy_assertions (
   else $fatal(1, "Group 1.2: lp_irdy did not deassert after LinkError-to-Reset");
 
   // Group 1.3
+  // §10.1, Table 10-1, lp_irdy
+  // §10.1.4
   assert_tx_valid_has_initiator_ready :
   assert property (disable iff (rdi.reset) rdi.lp_valid |-> rdi.lp_irdy)
   else $fatal(1, "Group 1.3: Adapter asserted lp_valid to send data without lp_irdy");
 
-  // Group 1.4
+  // Group 1.4 — LogPHY output check.
+  // §10.1, Table 10-1, pl_trdy
+  // §10.3.3.7
   assert_tx_ready_state :
   assert property (disable iff (rdi.reset) rdi.pl_trdy |->
         rdi.pl_state_sts == RDI_ACTIVE ||
@@ -80,6 +91,7 @@ module logphy_assertions (
   else $fatal(1, "Group 1.4: pl_trdy asserted outside Active or a LinkError stall handshake");
 
   // Group 1.5
+  // §10.1, Table 10-1, pl_trdy
   assert_tx_payload_known :
   assert property (disable iff (rdi.reset)
         rdi.lp_irdy && rdi.lp_valid && rdi.pl_trdy |-> !$isunknown(
@@ -87,7 +99,8 @@ module logphy_assertions (
   ))
   else $fatal(1, "Group 1.5: Unknown lp_data on an accepted mainband transfer");
 
-  // Group 1.6
+  // Group 1.6 — LogPHY output check.
+  // §10.1, Table 10-1, pl_error
   assert_rx_payload_known :
   assert property (disable iff (rdi.reset) rdi.pl_valid && !rdi.pl_error |-> !$isunknown(
       rdi.pl_data
