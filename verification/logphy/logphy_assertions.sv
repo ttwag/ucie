@@ -288,6 +288,22 @@ module logphy_assertions (
   // Rule 5 permits state and link-error requests before wake acknowledgment.
   // For rule 6, assert_adapter_cfg_clocked checks valid cfg beats in clock-gatable states.
 
+  // §10.1.3.2, Rule 2
+  assert_lp_clk_ack_eventually :
+  assert property (disable iff (rdi.reset) $rose(
+      rdi.pl_clk_req
+  ) |-> s_eventually ($rose(
+      rdi.lp_clk_ack
+  )))
+  else $fatal(1, "lp_clk_ack never asserted after pl_clk_req");
+
+  // §10.1.3.2, Rule 2
+  assert_lp_clk_ack_bubble :
+  assert property (disable iff (rdi.reset) $rose(
+      rdi.pl_clk_req
+  ) |-> !rdi.lp_clk_ack ##1 !rdi.lp_clk_ack)
+  else $fatal(1, "lp_clk_ack rose before the required bubble");
+
   // Group 6.1
   // §10.1.3.2, Rule 2
   assert_no_unsolicited_lp_clk_ack :
@@ -305,6 +321,15 @@ module logphy_assertions (
   assert_lp_clk_ack_release :
   assert property (disable iff (rdi.reset) $fell(rdi.lp_clk_ack) |-> !rdi.pl_clk_req)
   else $fatal(1, "Group 6.2: lp_clk_ack fell before pl_clk_req was released");
+
+  // §10.1.3.1, Rule 2
+  assert_pl_wake_ack_eventually :
+  assert property (disable iff (rdi.reset) $rose(
+      rdi.lp_wake_req
+  ) |-> s_eventually ($rose(
+      rdi.pl_wake_ack
+  )))
+  else $fatal(1, "pl_wake_ack never asserted after lp_wake_req");
 
   // Group 6.3
   // §10.1.3.1, Rule 2
@@ -332,21 +357,6 @@ module logphy_assertions (
   assert_pl_wake_ack_release :
   assert property (disable iff (rdi.reset) $fell(rdi.pl_wake_ack) |-> !rdi.lp_wake_req)
   else $fatal(1, "Group 6.5: pl_wake_ack fell before lp_wake_req was released");
-
-  // // Preserve the directed wake test's local simulation timeout.
-  // localparam int WAKE_ACK_TIMEOUT_CYCLES = 100;
-
-  // // Group 6.6
-  // assert_wake_ack_high_timeout:
-  // assert property (disable iff (rdi.reset)
-  //     $rose(rdi.lp_wake_req) |-> ##[2:WAKE_ACK_TIMEOUT_CYCLES] rdi.pl_wake_ack)
-  // else $fatal(1, "Group 6.6: pl_wake_ack did not arrive within the testbench timeout");
-
-  // // Group 6.7
-  // assert_wake_ack_low_timeout:
-  // assert property (disable iff (rdi.reset)
-  //     $fell(rdi.lp_wake_req) |-> ##[1:WAKE_ACK_TIMEOUT_CYCLES] !rdi.pl_wake_ack)
-  // else $fatal(1, "Group 6.7: pl_wake_ack did not clear within the testbench timeout");
 
   // --------------------------------------------------------
   // Group 7: Sideband packet transport and credits: PHY to adapter
