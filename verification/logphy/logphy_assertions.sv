@@ -283,7 +283,13 @@ module logphy_assertions (
   // --------------------------------------------------------
   // §10.1.3. Ack must lag both edges of its request. The rising edge has a bubble cycle.
 
+  // §10.1.3.1
+  // Rule 4 needs visibility into the internal clock-gating decision.
+  // Rule 5 permits state and link-error requests before wake acknowledgment.
+  // For rule 6, assert_adapter_cfg_clocked checks valid cfg beats in clock-gatable states.
+
   // Group 6.1
+  // §10.1.3.2, Rule 2
   assert_clk_ack_order :
   assert property (disable iff (rdi.reset) $rose(
       rdi.lp_clk_ack
@@ -295,6 +301,7 @@ module logphy_assertions (
   else $fatal(1, "Group 6.1: lp_clk_ack rose without pl_clk_req and its required bubble");
 
   // Group 6.2
+  // §10.1.3.2, Rule 3
   assert_clk_ack_release :
   assert property (disable iff (rdi.reset) $fell(
       rdi.lp_clk_ack
@@ -303,11 +310,9 @@ module logphy_assertions (
   ))
   else $fatal(1, "Group 6.2: lp_clk_ack fell before pl_clk_req was released");
 
-  // §10.1.3.1. The DUT implements this handshake in RDIWakeHandshakeResponder.scala.
-  // Rule 4 needs visibility into the internal clock-gating decision.
-  // Rule 5 permits state and link-error requests before wake acknowledgment.
-  // For rule 6, assert_adapter_cfg_clocked checks valid cfg beats in clock-gatable states.
   // Group 6.3
+  // §10.1.3.1, Rule 2
+  // The DUT implements this handshake in RDIWakeHandshakeResponder.scala.
   assert_wake_bubble :
   assert property (disable iff (rdi.reset) $rose(
       rdi.lp_wake_req
@@ -315,6 +320,7 @@ module logphy_assertions (
   else $fatal(1, "Group 6.3: pl_wake_ack rose before the required bubble");
 
   // Group 6.4
+  // §10.1.3.1, Rule 2
   assert_wake_ack_order :
   assert property (disable iff (rdi.reset) $rose(
       rdi.pl_wake_ack
@@ -326,6 +332,7 @@ module logphy_assertions (
   else $fatal(1, "Group 6.4: pl_wake_ack rose without an earlier lp_wake_req");
 
   // Group 6.5
+  // §10.1.3.1, Rule 3
   assert_wake_ack_release :
   assert property (disable iff (rdi.reset) $fell(
       rdi.pl_wake_ack
