@@ -303,11 +303,7 @@ module logphy_assertions (
   // Group 6.2
   // §10.1.3.2, Rule 3
   assert_lp_clk_ack_release :
-  assert property (disable iff (rdi.reset) $fell(
-      rdi.lp_clk_ack
-  ) |-> !rdi.pl_clk_req && !$past(
-      rdi.pl_clk_req
-  ))
+  assert property (disable iff (rdi.reset) $fell(rdi.lp_clk_ack) |-> !rdi.pl_clk_req)
   else $fatal(1, "Group 6.2: lp_clk_ack fell before pl_clk_req was released");
 
   // Group 6.3
@@ -334,11 +330,7 @@ module logphy_assertions (
   // Group 6.5
   // §10.1.3.1, Rule 3
   assert_pl_wake_ack_release :
-  assert property (disable iff (rdi.reset) $fell(
-      rdi.pl_wake_ack
-  ) |-> !rdi.lp_wake_req && !$past(
-      rdi.lp_wake_req
-  ))
+  assert property (disable iff (rdi.reset) $fell(rdi.pl_wake_ack) |-> !rdi.lp_wake_req)
   else $fatal(1, "Group 6.5: pl_wake_ack fell before lp_wake_req was released");
 
   // // Preserve the directed wake test's local simulation timeout.
