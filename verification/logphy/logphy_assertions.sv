@@ -287,76 +287,20 @@ module logphy_assertions (
   // Rule 4 needs visibility into the internal clock-gating decision.
   // Rule 5 permits state and link-error requests before wake acknowledgment.
   // For rule 6, assert_adapter_cfg_clocked checks valid cfg beats in clock-gatable states.
+  rdi_clock_wake_handshake_checker adapter_initiated_wake (
+      .clk  (rdi.lclk),
+      .reset(rdi.reset),
+      .req  (rdi.lp_wake_req),
+      .ack  (rdi.pl_wake_ack)
+  );
 
-  // §10.1.3.2, Rule 2
-  assert_lp_clk_ack_eventually :
-  assert property (disable iff (rdi.reset) $rose(
-      rdi.pl_clk_req
-  ) |-> s_eventually ($rose(
-      rdi.lp_clk_ack
-  )))
-  else $fatal(1, "lp_clk_ack never asserted after pl_clk_req");
-
-  // §10.1.3.2, Rule 2
-  assert_lp_clk_ack_bubble :
-  assert property (disable iff (rdi.reset) $rose(
-      rdi.pl_clk_req
-  ) |-> !rdi.lp_clk_ack ##1 !rdi.lp_clk_ack)
-  else $fatal(1, "lp_clk_ack rose before the required bubble");
-
-  // Group 6.1
-  // §10.1.3.2, Rule 2
-  assert_no_unsolicited_lp_clk_ack :
-  assert property (disable iff (rdi.reset) $rose(
-      rdi.lp_clk_ack
-  ) |-> rdi.pl_clk_req && $past(
-      rdi.pl_clk_req
-  ) && $past(
-      rdi.pl_clk_req, 2
-  ))
-  else $fatal(1, "Group 6.1: lp_clk_ack rose without pl_clk_req and its required bubble");
-
-  // Group 6.2
-  // §10.1.3.2, Rule 3
-  assert_lp_clk_ack_release :
-  assert property (disable iff (rdi.reset) $fell(rdi.lp_clk_ack) |-> !rdi.pl_clk_req)
-  else $fatal(1, "Group 6.2: lp_clk_ack fell before pl_clk_req was released");
-
-  // §10.1.3.1, Rule 2
-  assert_pl_wake_ack_eventually :
-  assert property (disable iff (rdi.reset) $rose(
-      rdi.lp_wake_req
-  ) |-> s_eventually ($rose(
-      rdi.pl_wake_ack
-  )))
-  else $fatal(1, "pl_wake_ack never asserted after lp_wake_req");
-
-  // Group 6.3
-  // §10.1.3.1, Rule 2
-  // The DUT implements this handshake in RDIWakeHandshakeResponder.scala.
-  assert_pl_wake_ack_bubble :
-  assert property (disable iff (rdi.reset) $rose(
-      rdi.lp_wake_req
-  ) |-> !rdi.pl_wake_ack ##1 !rdi.pl_wake_ack)
-  else $fatal(1, "Group 6.3: pl_wake_ack rose before the required bubble");
-
-  // Group 6.4
-  // §10.1.3.1, Rule 2
-  assert_no_unsolicited_pl_wake_ack :
-  assert property (disable iff (rdi.reset) $rose(
-      rdi.pl_wake_ack
-  ) |-> rdi.lp_wake_req && $past(
-      rdi.lp_wake_req
-  ) && $past(
-      rdi.lp_wake_req, 2
-  ))
-  else $fatal(1, "Group 6.4: pl_wake_ack rose without an earlier lp_wake_req");
-
-  // Group 6.5
-  // §10.1.3.1, Rule 3
-  assert_pl_wake_ack_release :
-  assert property (disable iff (rdi.reset) $fell(rdi.pl_wake_ack) |-> !rdi.lp_wake_req)
-  else $fatal(1, "Group 6.5: pl_wake_ack fell before lp_wake_req was released");
+  // §10.1.3.2
+  rdi_clock_wake_handshake_checker phy_initiated_wake (
+      .clk  (rdi.lclk),
+      .reset(rdi.reset),
+      .req  (rdi.pl_clk_req),
+      .ack  (rdi.lp_clk_ack)
+  );
 
   // --------------------------------------------------------
   // Group 7: Sideband packet transport and credits: PHY to adapter
@@ -400,4 +344,37 @@ module logphy_assertions (
   assert_adapter_cfg_payload_known :
   assert property (disable iff (rdi.reset) rdi.lp_cfg_vld |-> !$isunknown(rdi.lp_cfg))
   else $fatal(1, "Group 8.2: Unknown lp_cfg on a valid sideband beat");
+endmodule
+
+module rdi_clock_wake_handshake_checker (
+    input logic clk,
+    input logic reset,
+    input logic req,
+    input logic ack
+);
+  // §10.1.3.1 and §10.1.3.2, Rule 2
+  assert_eventually_ack :
+  assert property (@(posedge clk) disable iff (reset) $rose(req) |-> s_eventually ($rose(ack)))
+  else $fatal(1, "%m: ack never rose after req");
+
+  // §10.1.3.1 and §10.1.3.2, Rule 2
+  assert_ack_bubble :
+  assert property (@(posedge clk) disable iff (reset) $rose(req) |-> !ack ##1 !ack)
+  else $fatal(1, "%m: ack rose before the required bubble");
+
+  // §10.1.3.1 and §10.1.3.2, Rule 2
+  assert_no_unsolicited_ack :
+  assert property (@(posedge clk) disable iff (reset) $rose(
+      ack
+  ) |-> req && $past(
+      req
+  ) && $past(
+      req, 2
+  ))
+  else $fatal(1, "%m: ack rose without req and its required bubble");
+
+  // §10.1.3.1 and §10.1.3.2, Rule 3
+  assert_ack_release :
+  assert property (@(posedge clk) disable iff (reset) $fell(ack) |-> !req)
+  else $fatal(1, "%m: ack fell before req was released");
 endmodule
