@@ -1,4 +1,5 @@
 logphy_interface.sv
 logphy_wrapper.sv
 logphy_assertions.sv
+logphy_wake_pkg.sv
 tb_top.sv

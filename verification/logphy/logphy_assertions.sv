@@ -2,6 +2,7 @@
 // Both mainband and sideband assertions are sampled on lclk.
 module logphy_assertions (
     ucie_rdi_if rdi,
+    logical_phy_afe_if afe,
     input logic [3:0] lt_state
 );
   timeunit 1ns; timeprecision 1ps;
@@ -301,6 +302,12 @@ module logphy_assertions (
       .req  (rdi.pl_clk_req),
       .ack  (rdi.lp_clk_ack)
   );
+
+  // §10.1.3.1, Rule 2
+  // The spec says that pl_wake_ack goes high when the clock is ungated.
+  assert_pl_wake_ack_requires_clocks_ready :
+  assert property (disable iff (rdi.reset) rdi.pl_wake_ack |-> afe.status_clocksUngatedAndStable)
+  else $fatal(1, "pl_wake_ack is high when afe clock is not high");
 
   // --------------------------------------------------------
   // Group 7: Sideband packet transport and credits: PHY to adapter
