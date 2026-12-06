@@ -22,6 +22,8 @@ sim: rtl
 	export PATH="/share/instsww/cadence/XCELIUM2509/tools/bin:$$PATH"; \
 	cd "$(BUILD_DIR)" && \
 		xrun -64bit -sv -uvm \
+			-coverage u \
+			-covoverwrite \
 			-timescale 1ns/1ps \
 			-F "$(RTL_DIR)/filelist.f" \
 			-F "$(VERIFY_FILELIST)" \
