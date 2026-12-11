@@ -57,6 +57,7 @@ interface ucie_rdi_if #(
   logic                            lp_cfg_vld;
   logic                            lp_cfg_crd;
 
+`ifndef LOGPHY_FORMAL
   clocking logical_phy_cb @(posedge lclk);
     default input #1step output #1step;
     input reset;
@@ -130,6 +131,7 @@ interface ucie_rdi_if #(
   modport logical_phy(clocking logical_phy_cb);
 
   modport adapter(clocking adapter_cb);
+`endif
 
 endinterface
 
@@ -188,8 +190,10 @@ interface logical_phy_afe_if (
   logic [ 4:0] ctrl_clockPhaseSelect;
   logic        ctrl_doElectricalIdleTx;
   logic        ctrl_doElectricalIdleRx;
+  logic        ctrl_mbTxClkGate;
 
   // Clocking blocks use the testbench clock for the parallel AFE signals.
+`ifndef LOGPHY_FORMAL
   clocking logical_phy_cb @(posedge clock);
     default input #1step output #1step;
     input reset;
@@ -226,6 +230,7 @@ interface logical_phy_afe_if (
     input ctrl_clockPhaseSelect;
     input ctrl_doElectricalIdleTx;
     input ctrl_doElectricalIdleRx;
+    input ctrl_mbTxClkGate;
   endclocking
 
   clocking electrical_phy_cb @(posedge clock);
@@ -264,11 +269,13 @@ interface logical_phy_afe_if (
     input ctrl_clockPhaseSelect;
     input ctrl_doElectricalIdleTx;
     input ctrl_doElectricalIdleRx;
+    input ctrl_mbTxClkGate;
   endclocking
 
   modport logical_phy(clocking logical_phy_cb);
 
   modport electrical_phy(clocking electrical_phy_cb);
+`endif
 
 endinterface
 
@@ -292,6 +299,7 @@ interface logical_phy_sideband_if (
   logic sidebandLink_out_fwClockD1;
 
   // Clocking blocks use the testbench clock for the parallel sideband signals.
+`ifndef LOGPHY_FORMAL
   clocking logical_phy_cb @(posedge clock);
     default input #1step output #1step;
     input reset;
@@ -319,6 +327,7 @@ interface logical_phy_sideband_if (
   modport logical_phy(clocking logical_phy_cb);
 
   modport remote_partner(clocking remote_partner_cb);
+`endif
 
 endinterface
 
@@ -329,6 +338,9 @@ interface logical_phy_control_if (
     input logic clock,
     reset
 );
+
+  // The testbench feeds this driver-owned request back to the shared reset inputs.
+  logic reset_request = 1'b1;
 
   // Power and training retry control
   logic        ctrl_pwrGood;
@@ -408,6 +420,7 @@ interface logical_phy_control_if (
   logic [ 4:0] status_sideband_sbFirstFaultOpcode;
   logic [63:0] status_sideband_sbFirstFaultHeader;
 
+`ifndef LOGPHY_FORMAL
   clocking logical_phy_cb @(posedge clock);
     default input #1step output #1step;
     input reset;
@@ -537,5 +550,6 @@ interface logical_phy_control_if (
   modport logical_phy(clocking logical_phy_cb);
 
   modport system_control(clocking system_control_cb);
+`endif
 
 endinterface

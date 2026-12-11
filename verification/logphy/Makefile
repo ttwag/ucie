@@ -40,3 +40,19 @@ clean:
 
 clean-rtl:
 	rm -rf "$(RTL_DIR)"
+
+# The relocated UVM reset bench owns its build, run, and coverage rules.
+RESET_DIR := $(VERIFY_DIR)/reset
+RESET_MAKE_ARGS = $(if $(OUT),OUT="$(abspath $(OUT))") \
+                  $(if $(UVM_BUILD),BUILD="$(abspath $(UVM_BUILD))") \
+                  $(if $(UVM_SRC),UVM_SRC="$(abspath $(UVM_SRC))") \
+                  $(if $(and $(UVM_JOBS),$(filter undefined,$(origin JOBS))),JOBS="$(UVM_JOBS)") \
+                  $(if $(and $(SCENARIO),$(filter undefined,$(origin MODE))),MODE="$(SCENARIO)")
+
+.PHONY: uvm-build uvm-run
+
+uvm-build:
+	$(MAKE) -C "$(RESET_DIR)" build $(RESET_MAKE_ARGS)
+
+uvm-run:
+	$(MAKE) -C "$(RESET_DIR)" run $(RESET_MAKE_ARGS)
