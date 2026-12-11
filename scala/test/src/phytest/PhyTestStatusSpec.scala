@@ -2,11 +2,11 @@ package edu.berkeley.cs.uciedigital.phytest
 
 import chisel3._
 import chisel3.simulator.HasSimulator
-import chisel3.simulator.HasSimulator.simulators.verilator
 import chisel3.simulator.scalatest.ChiselSim
 
 import org.scalatest.funspec.AnyFunSpec
 
+import edu.berkeley.cs.uciedigital.UcieSimBackend
 import edu.berkeley.cs.uciedigital.Utils
 
 /** The two sticky queue flags, on their own. */
@@ -25,7 +25,7 @@ class QueueFlags extends Module {
 /** Counters and flags PhyTest keeps whatever mode it is in. */
 class PhyTestStatusSpec extends AnyFunSpec with ChiselSim {
   implicit val sim: HasSimulator =
-    verilator(verilatorSettings = Utils.quietVerilatorSettings)
+    UcieSimBackend.orVerilator(Utils.quietVerilatorSettings)
 
   val numLanes = 4
 
@@ -74,6 +74,45 @@ class PhyTestStatusSpec extends AnyFunSpec with ChiselSim {
         c.clock.step()
         c.io.regs.trackCntRst.poke(false.B)
         assert(counts == (BigInt(0), BigInt(0), BigInt(0)))
+      }
+    }
+  }
+
+  describe("TxClkGater underflow") {
+
+    /** Offers the gater one queued word and waits for it to go out. */
+    def offer(c: TxClkGater, continues: Boolean, first: Boolean): Unit = {
+      c.io.in.bits.continues.poke(continues.B)
+      c.io.in.bits.first.poke(first.B)
+      c.io.in.valid.poke(true.B)
+      var waited = 0
+      while (!c.io.in.ready.peek().litToBoolean) {
+        c.clock.step()
+        waited += 1
+        assert(waited < 8, "the gater never took the word")
+      }
+      c.clock.step()
+      c.io.in.valid.poke(false.B)
+    }
+    def underflow(c: TxClkGater): Boolean = c.io.underflow.peek().litToBoolean
+
+    it("should flag a run that ran dry and went on, not one stopped early") {
+      simulate(new TxClkGater(numLanes)) { c =>
+        c.io.gate.poke(false.B)
+        c.io.idlePackets.poke(0.U)
+        c.io.in.bits.gapAfter.poke(false.B)
+        // A run that stops with more of it due, as stopping an infinite run
+        // with `txFsmRst` leaves it, then the next run.
+        offer(c, continues = true, first = true)
+        offer(c, continues = true, first = false)
+        c.clock.step(4)
+        offer(c, continues = true, first = true)
+        assert(!underflow(c), "a stopped run is not an underflow")
+        // That run's queue runs dry, and the run then goes on.
+        c.clock.step(4)
+        assert(!underflow(c), "not until the run goes on")
+        offer(c, continues = false, first = false)
+        assert(underflow(c))
       }
     }
   }
