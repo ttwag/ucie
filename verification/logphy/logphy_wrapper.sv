@@ -1,8 +1,8 @@
 module logphy_wrapper (
-    ucie_rdi_if             rdi,
-    logical_phy_afe_if      afe,
-    logical_phy_sideband_if sideband,
-    logical_phy_control_if  ctrl
+    ucie_rdi_if            rdi,
+    logical_phy_control_if ctrl,
+    logical_phy_afe_if     afe,
+    logical_phy_sideband_if sideband
 );
   LogicalPhy dut (
       // DUT clock and reset
@@ -212,6 +212,7 @@ module logphy_wrapper (
       .io_analog_ctrl_freqSel(afe.ctrl_freqSel),
       .io_analog_ctrl_clockPhaseSelect(afe.ctrl_clockPhaseSelect),
       .io_analog_ctrl_doElectricalIdleTx(afe.ctrl_doElectricalIdleTx),
-      .io_analog_ctrl_doElectricalIdleRx(afe.ctrl_doElectricalIdleRx)
+      .io_analog_ctrl_doElectricalIdleRx(afe.ctrl_doElectricalIdleRx),
+      .io_analog_ctrl_mbTxClkGate(afe.ctrl_mbTxClkGate)
   );
 endmodule

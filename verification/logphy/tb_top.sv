@@ -4,7 +4,7 @@ module tb_top;
   import logphy_wake_pkg::*;
 
   logic clock = 1'b0;
-  logic reset = 1'b1;
+  wire reset = ctrl.reset_request;
   logic clocks_ready = 1'b0;
 
   always #5ns clock = ~clock;
@@ -120,7 +120,7 @@ module tb_top;
     // trigger reset
     repeat (2) @(posedge clock);
     @(negedge clock);
-    reset = 1'b0;
+    ctrl.reset_request = 1'b0;
   endtask
 
   initial begin
