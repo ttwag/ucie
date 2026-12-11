@@ -30,6 +30,7 @@ sim: rtl
 			-incdir "$(RTL_DIR)" \
 			-top tb_top \
 			+dump_waves \
+			+UVM_TIMEOUT=100000,NO \
 			-l logphy.log \
 			-history_file logphy.history \
 			-access +rwc
