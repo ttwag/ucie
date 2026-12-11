@@ -1,8 +1,8 @@
 package edu.berkeley.cs.uciedigital.tilelink
 
 import chisel3._
-import chisel3.layer.block
-import chisel3.layers.Verification
+import edu.berkeley.cs.uciedigital.logphy.{DefaultTuner, PatternDefs}
+import edu.berkeley.cs.uciedigital.sideband.SidebandParams
 import chisel3.util._
 import chisel3.experimental.BundleLiterals._
 import freechips.rocketchip.prci._
@@ -23,12 +23,23 @@ import edu.berkeley.cs.uciedigital.top.{
   UcieDigitalTopParams,
   UcieDigitalTopPhyIO
 }
-import edu.berkeley.cs.uciedigital.regs.UcieRegBlock
+import edu.berkeley.cs.uciedigital.regs.{
+  UcieIrqs,
+  UcieRegBlock,
+  SidebandRegTargetResp
+}
 import freechips.rocketchip.diplomacy.{SimpleDevice, AddressSet}
+import freechips.rocketchip.interrupts.{IntSourceNode, IntSourcePortSimple}
 import org.chipsalliance.diplomacy._
 import org.chipsalliance.diplomacy.lazymodule._
 import edu.berkeley.cs.uciedigital.phy.macros.{
+  Dcc,
+  DccCalParams,
+  DccController,
+  DccMode,
+  DccPinsIO,
   PadDriverCtlIO,
+  RxDataLane,
   SbSerialIO,
   TxLaneCtlIO
 }
@@ -37,6 +48,7 @@ import edu.berkeley.cs.uciedigital.phy.macros.clocking.{
   PllCfgIO,
   RstSync
 }
+import edu.berkeley.cs.uciedigital.utils.Sync3
 import freechips.rocketchip.util.AsyncQueueParams
 import freechips.rocketchip.util.AsyncQueue
 import freechips.rocketchip.diplomacy.BufferParams
@@ -66,11 +78,19 @@ case class UcieTLParams(
     maxInflight: Int = 1,
     clientIdBits: Int = 8,
     includeDefaultModels: Boolean = false,
+    // Shortens the RESET and LinkError hold times, which every bring-up waits
+    // out in full. The 8 ms training timeout stays, as it only fires on a hang.
     sim: Boolean = false,
+    // Keep Adapter and Logical PHY sideband timing identical. The defaults
+    // retain production timing.
+    sidebandParams: SidebandParams = SidebandParams(),
     ucieRegsBaseAddress: BigInt = 0x40000,
     // Frames the sideband TL receiver can hold before the digital domain has
     // to drain them. Must be a power of two.
     sbRxQueueDepth: Int = 4,
+    // UCIe interrupts out of UcieTL, in UcieRegTop's source order. Off by
+    // default. An SoC that turns it on connects `UcieTL.intNode`.
+    includeInterrupts: Boolean = false,
     // Names the emitted module (see `moduleSuffix`). Instances with the same id
     // share a SystemVerilog module. Give an instance its own id to harden it
     // separately in physical design.
@@ -110,6 +130,16 @@ case class UcieTLParams(
     * the groups and keep the hierarchies apart. Id 0 keeps the unsuffixed name.
     */
   def moduleSuffix: String = if (moduleId == 0) "" else s"_$moduleId"
+
+  // The sideband timing the controller is built with. 20 cycles matches the
+  // RESET hold main used for `sim`.
+  def controllerSidebandParams: SidebandParams =
+    if (sim)
+      sidebandParams.copy(
+        resetMinResidencyCycles = 20,
+        linkErrorMinResidencyCycles = 20
+      )
+    else sidebandParams
   // Width of the credit fields carried alongside every framed TL packet.
   def creditBits: Int = log2Up(tlBufferDepth + 1)
   def instantiate(params: OffchipSubsystemParams, id: Int)(implicit
@@ -340,6 +370,8 @@ class UcieClkRegs(
       val rxDividerRstb = Output(AsyncReset())
       // The TX clock generator's two dividers alone. See `cfgTxClkGenRst`.
       val txClkGenRstb = Output(AsyncReset())
+      // The clocking tile's PHY test and sideband dividers and TX clock gate.
+      val clkTileRstb = Output(AsyncReset())
       // The rate link training has negotiated, from the UCIe controller. It is
       // produced on the TX sideband clock, which this block does not run on.
       val freqSel = Input(UInt(4.W))
@@ -414,28 +446,19 @@ class UcieClkRegs(
     // training moves to a new rate; see `autoApply`.
     val freqSelAutoEn = RegInit(false.B)
 
-    // `freqSel` crosses from the TX sideband clock through two flops per bit.
-    // It is a held value that changes once per rate negotiation, not a pulse.
-    // The only risk is a cycle of skew between bits while it settles, and the
-    // table is read only after the controller stops changing it.
-    val freqSelSync = {
-      val stage0 = RegInit(0.U(4.W))
-      val stage1 = RegInit(0.U(4.W))
-      stage0 := io.freqSel
-      stage1 := stage0
-      stage1
+    // `freqSel` crosses from the sideband clock. It changes only in SPEEDIDLE
+    // and is then held, so a word crossing is sound. The bits can skew for a
+    // cycle while it settles, and the table is read only after it stops.
+    val freqSelSync = withClockAndReset(clock, reset) {
+      Sync3.word(io.freqSel)
     }
     val selected = rateCfg(freqSelSync(2, 0))
 
-    // Lock comes from the tile's own timing, not any clock here, so it gets
-    // the same two flops. It is a level that settles once per wake-up, not a
-    // pulse, so the delay loses nothing.
-    val pllLockSync = {
-      val stage0 = RegInit(0.U(2.W))
-      val stage1 = RegInit(0.U(2.W))
-      stage0 := io.pllLock
-      stage1 := stage0
-      stage1
+    // Lock crosses from the tile's own timing rather than any clock here. Each
+    // bit is an independent level that settles once per wake-up, so a per-bit
+    // synchronizer is the whole crossing.
+    val pllLockSync = withClockAndReset(clock, reset) {
+      Sync3.word(io.pllLock)
     }
 
     // CLOCK METERS
@@ -504,9 +527,9 @@ class UcieClkRegs(
         RegInit(true.B),
         RegInit(false.B)
       )
-    // What the PHY test and TX sideband dividers each divide (PLL8, PLL12 or
-    // the analog bypass pin), held like the rest. Both reset to PLL8, which
-    // has no effect until a clock leaves its bypass pin.
+    // What the PHY test and TX sideband dividers each divide (0 PLL8, 1
+    // PLL12), held like the rest. Both reset to PLL8, which has no effect
+    // until a clock leaves its bypass pin.
     val (phyTestClkSrcSel, sbClkSrcSel) =
       (
         RegInit(0.U(ClockingTile.phyTestClkSrcSelWidth.W)),
@@ -687,6 +710,11 @@ class UcieClkRegs(
     // low for TX, `rxClkEn` low for RX), then turn the clock back on. Every
     // divider then restarts on a common edge.
     //
+    // At /2 and /4 this and `ucieRst` also stop TxClk, through
+    // `txClkGenRstb`, which freezes the TX gate's synchronizer. So the TX gate
+    // must have shut before either is asserted: `clkEn` low for at least
+    // `gateDwell`. The generated `reset_dividers` and `reset_ucie` wait for it.
+    //
     // These reach the dividers as asynchronous resets, so release is clean
     // only with the divided clocks stopped. They live here on the chip clock,
     // not with the lane controls, so they stay writable while the UCIe main
@@ -727,14 +755,13 @@ class UcieClkRegs(
     val cfgGatePhyTest = RegInit(false.B)
     val cfgGateSb = RegInit(false.B)
 
-    // Holds the TX data and quadrature dividers (which make the TX clocks from
-    // the main clock) in reset during the switch. They are ahead of the TX
-    // gate and run whenever the main clock does, so a new source or coarse
-    // phase can give them a runt edge and leave them a cycle apart. (The
-    // phase depends partly on which main clock edge the quadrature divider
-    // counts.) Released before the gate opens, they restart together at the
-    // requested phase. The lane dividers, past the gate, are not reset and
-    // keep their count across an apply.
+    // Meant to hold the main clock dividers (which make the TX clocks from the
+    // main clock) in reset during the switch, so they restart together at the
+    // requested phase. `main_clk_sel_core` has no reset, so it reaches
+    // nothing: the dividers run whenever the main clock does, and TxClkQ's
+    // lead is the requested phase give or take whole main clock periods. The
+    // lane dividers, past the gate, are not reset and keep their count across
+    // an apply.
     //
     // Also asserted by `txDividerRstb`'s sources (software's divider reset
     // and the UCIe reset), so these two restart with the rest.
@@ -743,6 +770,10 @@ class UcieClkRegs(
       !(ucieRstReq || txDividerRst || cfgTxClkGenRst),
       false.B
     ).asAsyncReset
+
+    // Resets the clocking tile's PHY test and sideband dividers and the TX
+    // clock gate: held with the chip reset, released one chip clock after it.
+    io.clkTileRstb := RegNext(true.B, false.B).asAsyncReset
 
     // High: writing the coarse phase or the delay code starts an apply by
     // itself (see above). Low (reset): they are applied fields like the rest
@@ -753,14 +784,34 @@ class UcieClkRegs(
     val phaseChanges = txClkPhase =/= liveTxClkPhase ||
       clkPhaseSel =/= liveClkPhaseSel
 
+    // What an apply changes in each PLL: its enable, or a setting it runs on.
+    val pllEnables = Seq(live.pll8En, live.pll12En)
+    val pllChanges = Seq(
+      pending.pll8En =/= live.pll8En ||
+        pll8Cfg.asUInt =/= livePll8Cfg.asUInt ||
+        pll8Dcoarse =/= livePll8Dcoarse,
+      pending.pll12En =/= live.pll12En ||
+        pll12Cfg.asUInt =/= livePll12Cfg.asUInt
+    )
+    // Whether a clock on `bypass` and `src` divides PLL `i`.
+    def divides(bypass: Bool, src: UInt, i: Int): Bool =
+      !bypass && src === i.U
+
     // What an apply changes under the PHY test and TX sideband clocks: the
-    // bypass select, or the PLL select or ratio while the clock stays on its
-    // divider. On the bypass pin, those two are behind the mux and do nothing.
+    // bypass select, the PLL select or ratio while the clock stays on its
+    // divider, or the PLL it divides. On the bypass pin, the rest are behind
+    // the mux and do nothing.
+    def pllUnder(bypass: Bool, src: UInt): Bool =
+      (0 until 2)
+        .map(i => divides(bypass, src, i) && pllChanges(i))
+        .reduce(_ || _)
     val phyTestChanges = phyTestClkBypassEn =/= livePhyTestBypass ||
       (!phyTestClkBypassEn && (phyTestClkSrcSel =/= livePhyTestSrc ||
-        phyTestClkDiv =/= livePhyTestDiv))
+        phyTestClkDiv =/= livePhyTestDiv)) ||
+      pllUnder(livePhyTestBypass, livePhyTestSrc)
     val sbChanges = sbClkBypassEn =/= liveSbBypass ||
-      (!sbClkBypassEn && (sbClkSrcSel =/= liveSbSrc || sbClkDiv =/= liveSbDiv))
+      (!sbClkBypassEn && (sbClkSrcSel =/= liveSbSrc || sbClkDiv =/= liveSbDiv)) ||
+      pllUnder(liveSbBypass, liveSbSrc)
     // Whether an apply may move those fields now: their gate is shut, software
     // runs that gate, or they change nothing.
     val phyTestSafe = cfgGatePhyTest || !gatePhyTestOnApply || !phyTestChanges
@@ -768,10 +819,12 @@ class UcieClkRegs(
 
     // A PHY test or TX sideband clock reopened onto its divider must also
     // wait for the PLL it divides, which this apply may have just turned on.
-    // The analog bypass pin has no lock and counts as ready (as for the UCIe
-    // main clock), and so does the spare code.
-    def srcLocked(src: UInt): Bool = MuxLookup(src, true.B)(
-      Seq(0.U -> pllLockSync(0), 1.U -> pllLockSync(1))
+    // A PLL that is off counts as ready: its clock's gate stays shut (see
+    // `phyTestPllOff`), so nothing waits on it.
+    def srcLocked(src: UInt): Bool = Mux(
+      src(0),
+      !pllEnables(1) || pllLockSync(1),
+      !pllEnables(0) || pllLockSync(0)
     )
     val phyTestLocked = !cfgGatePhyTest || livePhyTestBypass ||
       srcLocked(livePhyTestSrc)
@@ -786,6 +839,14 @@ class UcieClkRegs(
         ClkUngateSrc.delay -> (applyCount >= ungateDelay)
       )
     )
+
+    // After an apply changes the settings of a PLL that stays on, its lock
+    // can take a while to drop, if the change upsets it at all. So the wait
+    // doesn't end in its first `gateDwell` cycles, and a lock lost in them
+    // holds the gates until it returns.
+    val pllSettling = RegInit(false.B)
+    val pllHolding = applyPhase === ClkApplyPhase.ungateWait &&
+      !gateDwellDone && pllSettling
 
     // Whether the tile is running the table's entry for the rate training has
     // settled on.
@@ -822,6 +883,7 @@ class UcieClkRegs(
       cfgGateSb := false.B
       cfgTxClkGenRst := false.B
       applyCount := 0.U
+      pllSettling := false.B
     }.otherwise {
       switch(applyPhase) {
         is(ClkApplyPhase.idle) {
@@ -863,10 +925,28 @@ class UcieClkRegs(
               // which gates to shut: copied now, it would switch that clock
               // with its gate open.
               applyReq := !(phyTestSafe && sbSafe)
-              live := pending
-              livePll8Cfg := pll8Cfg
-              livePll12Cfg := pll12Cfg
-              livePll8Dcoarse := pll8Dcoarse
+              // A PLL under a PHY test or sideband clock whose gate is open
+              // can't move either. Then nothing in the rate or the PLLs
+              // moves, so the main clock doesn't land on a PLL left behind,
+              // and the apply that follows moves it all.
+              val pllSafe = (0 until 2)
+                .map(i =>
+                  (phyTestSafe ||
+                    !divides(livePhyTestBypass, livePhyTestSrc, i)) &&
+                    (sbSafe || !divides(liveSbBypass, liveSbSrc, i))
+                )
+                .reduce(_ && _)
+              when(pllSafe) {
+                live := pending
+                livePll8Cfg := pll8Cfg
+                livePll12Cfg := pll12Cfg
+                livePll8Dcoarse := pll8Dcoarse
+                pllSettling := (live.pll8En && pending.pll8En &&
+                  (pll8Cfg.asUInt =/= livePll8Cfg.asUInt ||
+                    pll8Dcoarse =/= livePll8Dcoarse)) ||
+                  (live.pll12En && pending.pll12En &&
+                    pll12Cfg.asUInt =/= livePll12Cfg.asUInt)
+              }
               when(phyTestSafe) {
                 livePhyTestDiv := phyTestClkDiv
                 livePhyTestBypass := phyTestClkBypassEn
@@ -878,7 +958,7 @@ class UcieClkRegs(
                 liveSbSrc := sbClkSrcSel
               }
             }
-            // Whenever this apply can have upset the TX dividers: a new
+            // Whenever this apply can have upset the main clock dividers: a new
             // source or ratio, or a new coarse phase. A delay code alone is
             // past them.
             cfgTxClkGenRst := applyFull || txClkPhase =/= liveTxClkPhase
@@ -889,18 +969,19 @@ class UcieClkRegs(
         is(ClkApplyPhase.ungateWait) {
           // A phase alone has no new source to wait out.
           applyCount := applyCount + 1.U
-          when(!applyFull || ungateOk) {
+          when(!applyFull || (ungateOk && !pllHolding)) {
             when(applyFull) {
               ungateReq := false.B
             }
+            pllSettling := false.B
             cfgTxClkGenRst := false.B
             applyCount := 0.U
             applyPhase := ClkApplyPhase.rstOut
           }
         }
         is(ClkApplyPhase.rstOut) {
-          // The TX dividers out of reset and running before the gate opens
-          // on them.
+          // The main clock dividers' reset released before the gate opens on
+          // them.
           applyCount := applyCount + 1.U
           when(applyCount === (UcieClkRegs.clkGenRstDwell - 1).U) {
             cfgGate := false.B
@@ -956,12 +1037,21 @@ class UcieClkRegs(
       )
 
     // Each output's FSM-mode value. The gates are software's enable, shut
-    // while an apply holds them. The PLL enables are exactly what was
-    // applied, even for a PLL the PHY test or TX sideband divider uses:
-    // turning that PLL off stops that clock with its gate open.
+    // while an apply holds them. The PLL enables are what was applied, even
+    // for a PLL the PHY test or TX sideband divider uses. An apply that turns
+    // that PLL off shuts that clock's gate while the clock still runs, and the
+    // gate stays shut while the PLL is off. A gate takes its enable on the
+    // clock it gates, so one left open on a stopped clock would pass the first
+    // edges of the PLL starting up again.
+    val phyTestPllOff = (0 until 2)
+      .map(i => divides(livePhyTestBypass, livePhyTestSrc, i) && !pllEnables(i))
+      .reduce(_ || _)
+    val sbPllOff = (0 until 2)
+      .map(i => divides(liveSbBypass, liveSbSrc, i) && !pllEnables(i))
+      .reduce(_ || _)
     val fsmClkEn = clkEn && !cfgGate
-    val fsmPhyTestClkEn = phyTestClkEn && !cfgGatePhyTest
-    val fsmSbClkEn = sbClkEn && !cfgGateSb
+    val fsmPhyTestClkEn = phyTestClkEn && !cfgGatePhyTest && !phyTestPllOff
+    val fsmSbClkEn = sbClkEn && !cfgGateSb && !sbPllOff
 
     // Into manual mode: every register takes what its output is, so the
     // outputs do not move when they switch over to the registers.
@@ -1166,7 +1256,7 @@ class UcieClkRegs(
 }
 
 /** Phases of a clock configuration apply: shut the gate, switch under it, wait
-  * out the new source's wake-up, let the TX dividers back out of reset, then
+  * out the new source's wake-up, release the main clock dividers' reset, then
   * let the clocks back out.
   */
 object ClkApplyPhase extends ChiselEnum {
@@ -1242,9 +1332,8 @@ object UcieClkRegs {
     */
   val defaultGateDwell = 32
 
-  /** Cycles between the TX dividers' release and the TX gate opening on them:
-    * the release crossing its flop here, then the dividers' own synchronizer on
-    * the main clock, with room to spare.
+  /** Cycles between releasing the main clock dividers' reset and the TX gate
+    * opening on them. The cell has no reset, so nothing needs them now.
     */
   val clkGenRstDwell = 4
 
@@ -1386,39 +1475,33 @@ class UcieTLRegs(
         // Every driver segment off out of reset, so a lane stays quiet until
         // software brings it up.
         w.tile := TxLaneCtlIO.off
-        // The TX tile serializes through an adjacent-pairing tree, so it sends
-        // `DataIN[bitrev5(t)]` in UI `t`. Applying the same permutation here
-        // cancels it, so the word goes on the wire in plain bit order.
-        // Software can still program any other mapping.
+        // The lane already sends its word bit 0 first, so the identity puts it
+        // on the wire in plain bit order. Software can program any other
+        // mapping.
         for (i <- 0 until 32) {
-          w.shuffler(i) := Phy.treeBitOrder(i).U(5.W)
+          w.shuffler(i) := i.U(5.W)
         }
         w.sample_negedge := false.B
+        // Driven by the DCC controller; see `dcc` below.
+        w.dcc := DccPinsIO.idle
         w
       })))
       val rxctl = RegInit(VecInit(Seq.fill(params.numLanes + 5)({
         val w = Wire(new RxLaneDigitalCtlIO)
-        // No added delay out of reset; software trims from here.
-        w.Dctrl := 0.U
-        w.zen := false.B
-        w.zctl := 0.U
-        w.vref_sel := 63.U
-        w.afeBypassEn := false.B
-        w.afeOpCycles := 16.U
-        w.afeOverlapCycles := 2.U
-        w.afeBypass.aEn := false.B
-        w.afeBypass.aPc := true.B
-        w.afeBypass.bEn := false.B
-        w.afeBypass.bPc := true.B
-        w.afeBypass.selA := false.B
-        // The RX tile deserializes through the mirror of the TX tile's tree,
-        // so `dout(j)` holds the bit received in UI `bitrev5(j)`. Applying the
-        // same permutation here cancels it, so the digital side reads the word
-        // in wire order. Software can still program any other mapping.
+        // Unterminated, the front end's DAC at mid-scale, no added clock
+        // delay; software trims from here.
+        w.tile.Dctrl := 0.U
+        w.tile.RES_ON := 0.U
+        w.tile.VREF := RxDataLane.VrefMid.U
+        // The lane already hands over its word in arrival order, so the
+        // identity reads it in wire order. Software can program any other
+        // mapping.
         for (i <- 0 until 32) {
-          w.shuffler(i) := Phy.treeBitOrder(i).U(5.W)
+          w.shuffler(i) := i.U(5.W)
         }
         w.sample_negedge := false.B
+        // Driven by the DCC controller; see `dcc` below.
+        w.dcc := DccPinsIO.idle
         w
       })))
       // DEBUG CIRCUITRY
@@ -1448,14 +1531,75 @@ class UcieTLRegs(
         // Every driver segment off out of reset, so a lane stays quiet until
         // software brings it up.
         w.tile := TxLaneCtlIO.off
-        // Cancels the tile's tree, as on the other TX lanes, so the word goes
-        // on the wire in plain bit order.
+        // Plain bit order, as on the other TX lanes.
         for (i <- 0 until 32) {
-          w.shuffler(i) := Phy.treeBitOrder(i).U(5.W)
+          w.shuffler(i) := i.U(5.W)
         }
         w.sample_negedge := false.B
+        w.dcc := DccPinsIO.idle
         w
       })
+
+      // DUTY-CYCLE CORRECTORS
+      // Every TX and RX tile has one, the P forwarded-clock RX tile included.
+      // One `DccController` drives them all: open loop (each lane's
+      // `txDcc`/`rxDcc` register straight to its pins), or calibrating the
+      // lanes in the masks, once or continuously. `txDcc`, its results and
+      // `dccCalTxMask` are indexed like `txctl`, with the TX debug lane last;
+      // `rxDcc`, its results and `dccCalRxMask` like `rxctl` (the N clock
+      // bump's entries do nothing: it has no tile).
+      val numTxDcc = params.numLanes + 6
+      val numRxctl = params.numLanes + 5
+      val txDcc = RegInit(VecInit(Seq.fill(numTxDcc)(DccPinsIO.idle)))
+      val rxDcc = RegInit(VecInit(Seq.fill(numRxctl)(DccPinsIO.idle)))
+      val dccMode = RegInit(DccMode.OpenLoop.U(DccMode.Width.W))
+      // Load band for every corrector: 0 16 GHz, 1 12 GHz, 2 8 GHz, matching
+      // the main clock. Out of reset, PLL8.
+      val dccBand = RegInit(2.U(Dcc.BandWidth.W))
+      val dccCalParams = RegInit(DccCalParams.default)
+      val dccCalTxMask = RegInit(((BigInt(1) << numTxDcc) - 1).U(numTxDcc.W))
+      val dccCalRxMask = RegInit(((BigInt(1) << numRxctl) - 1).U(numRxctl.W))
+      val dccCalStart = Wire(DecoupledIO(UInt(1.W)))
+      dccCalStart.ready := true.B
+      // The controller's lanes: every TX tile in `txDcc` order, then the RX
+      // tiles in `rxctl` order. The PHY's RX lanes are clocked by the RX clock
+      // (group 1); the TX tiles, and the loopback receiver, which samples with
+      // a TX clock, by the TX clock (group 0).
+      val rxDccLanes =
+        (0 until Phy.numRxLanes(params.numLanes)) :+ (params.numLanes + 4)
+      val dcc = Module(
+        new DccController(
+          Seq.fill(numTxDcc)(0) ++ rxDccLanes.map(l =>
+            if (l == params.numLanes + 4) 0 else 1
+          )
+        )
+      )
+      dcc.io.mode := dccMode
+      dcc.io.start := dccCalStart.valid
+      dcc.io.laneMask := Cat(
+        VecInit(rxDccLanes.map(dccCalRxMask(_))).asUInt,
+        dccCalTxMask
+      )
+      dcc.io.params := dccCalParams
+      dcc.io.band := dccBand
+      dcc.io.openLoop := VecInit(txDcc ++ rxDccLanes.map(rxDcc(_)))
+      dcc.io.cmpQ := VecInit(
+        io.phy.txDccCmpQ ++
+          Seq(io.test.loopbackTxDccCmpQ, io.test.txDebugDccCmpQ) ++
+          io.phy.rxDccCmpQ :+ io.test.loopbackRxDccCmpQ
+      )
+      dcc.io.groupToggle := VecInit(io.phy.txDivToggle, io.phy.rxDivToggle)
+      def txDccPins(l: Int): DccPinsIO = dcc.io.pins(l)
+      def rxDccPins(l: Int): DccPinsIO =
+        dcc.io.pins(numTxDcc + rxDccLanes.indexOf(l))
+      // Each lane's result: code, RDAC, whether it has a calibration, and its
+      // comparator's live decision, synchronized.
+      def dccResult(i: Int): UInt = Cat(
+        dcc.io.resultCode(i).asUInt,
+        dcc.io.resultRdac(i),
+        dcc.io.calibrated(i),
+        dcc.io.cmpQSync(i)
+      )
 
       val debugTxTestMode = RegInit(TxTestMode.manual)
       val debugTxDataMode = RegInit(DataMode.finite)
@@ -1491,10 +1635,10 @@ class UcieTLRegs(
       val lastSeenTLReq = RegInit(0.U)
       lastSeenTLReq := io.lastSeenTLReq
 
-      // 2-FF sync: the flag is sticky and set in the digital clock domain,
-      // which is asynchronous to the UCIe clock the registers run on.
-      val sbTlRxOverflow =
-        RegNext(RegNext(io.sbTlRxOverflow, false.B), false.B)
+      // The flag is sticky and set in the digital clock domain, which is
+      // asynchronous to the PhyTest clock of the registers. It goes through the
+      // shared helper, so every crossing in the design is greppable.
+      val sbTlRxOverflow = Sync3(io.sbTlRxOverflow)
 
       // Controls added on top of the original test modes. Each resets to the
       // value that leaves those modes unchanged. See `PhyTestRegsIO`.
@@ -1542,6 +1686,7 @@ class UcieTLRegs(
       val trackCntHold = RegInit(false.B)
       val txClkDirect = RegInit(false.B)
       io.txClkDirect := txClkDirect
+      val txClkPFromSram = RegInit(false.B)
       // 2-FF syncs, like `sbTlRxOverflow`: each flag is sticky and set on a
       // packet clock.
       val txTestFifoUnderflow =
@@ -1661,21 +1806,40 @@ class UcieTLRegs(
       // feature, so these go to PhyTest, not the PHY.
       io.test.txValidLaneSel := applyShift(txValidLaneSel)
       io.test.rxValidLaneSel := applyShift(rxValidLaneSel)
-      io.phy.txctl := applyShift(VecInit(txctl.take(params.numLanes + 4)))
-      io.phy.rxctl := applyShift(VecInit(rxctl.take(params.numLanes + 4)))
+      // Each lane's control, with its corrector's pins from the controller.
+      def withTxDcc(c: TxLaneDigitalCtlIO, l: Int): TxLaneDigitalCtlIO = {
+        val w = WireDefault(c)
+        w.dcc := txDccPins(l)
+        w
+      }
+      def withRxDcc(c: RxLaneDigitalCtlIO, l: Int): RxLaneDigitalCtlIO = {
+        val w = WireDefault(c)
+        w.dcc := (if (rxDccLanes.contains(l)) rxDccPins(l) else DccPinsIO.idle)
+        w
+      }
+      io.phy.txctl := applyShift(
+        VecInit((0 until params.numLanes + 4).map(l => withTxDcc(txctl(l), l)))
+      )
+      io.phy.rxctl := applyShift(
+        VecInit((0 until params.numLanes + 4).map(l => withRxDcc(rxctl(l), l)))
+      )
       io.phy.txUiDelay := applyShift(txUiDelay)
       io.phy.rxUiDelay := applyShift(rxUiDelay)
       io.test.rxUiDelay := applyShift(rxUiDelay)
       // The last lane control slot belongs to the tester's loopback pair, which
       // lives in PhyTest rather than in the PHY.
-      io.test.loopbackTxctl := applyShift(txctl(params.numLanes + 4))
-      io.test.loopbackRxctl := applyShift(rxctl(params.numLanes + 4))
+      io.test.loopbackTxctl := applyShift(
+        withTxDcc(txctl(params.numLanes + 4), params.numLanes + 4)
+      )
+      io.test.loopbackRxctl := applyShift(
+        withRxDcc(rxctl(params.numLanes + 4), params.numLanes + 4)
+      )
 
       // Debug circuitry: the observation bump drivers and the TX data debug
       // lane, all owned by PhyTest.
       io.test.driverctl := applyShift(debugDriverctl)
       io.test.debugMuxSel := applyShift(debugMuxSel)
-      io.test.txctl := applyShift(debugTxctl)
+      io.test.txctl := applyShift(withTxDcc(debugTxctl, params.numLanes + 5))
       io.test.txDebugTestMode := applyShift(debugTxTestMode)
       io.test.txDebugDataMode := applyShift(debugTxDataMode)
       io.test.txDebugLfsrSeed := applyShift(debugTxLfsrSeed)
@@ -1704,6 +1868,7 @@ class UcieTLRegs(
       io.test.txClkPostamble := applyShift(txClkPostamble)
       io.test.txClkParkAlternate := applyShift(txClkParkAlternate)
       io.test.txTrackClk := applyShift(txTrackClk)
+      io.test.txClkPFromSram := applyShift(txClkPFromSram)
       io.test.txTrackWord := applyShift(txTrackWord)
       io.test.rxCaptureStart := applyShift(rxCaptureStart)
       io.test.txInjectError := applyShift(txInjectError.valid)
@@ -1820,23 +1985,15 @@ class UcieTLRegs(
         )
       }) ++ (0 until params.numLanes + 5).flatMap((i: Int) => {
         Seq(
-          toRegFieldRw(rxctl(i).zen, s"rxctl_${i}_zen"),
-          toRegFieldRw(rxctl(i).zctl, s"rxctl_${i}_zctl"),
-          toRegFieldRw(rxctl(i).vref_sel, s"rxctl_${i}_vrefSel"),
-          toRegFieldRw(rxctl(i).afeBypassEn, s"rxctl_${i}_afeBypassEn"),
-          toRegFieldRw(rxctl(i).afeBypass, s"rxctl_${i}_afeBypass"),
-          toRegFieldRw(rxctl(i).afeOpCycles, s"rxctl_${i}_afeOpCycles"),
-          toRegFieldRw(
-            rxctl(i).afeOverlapCycles,
-            s"rxctl_${i}_afeOverlapCycles"
-          )
+          toRegFieldRw(rxctl(i).tile.RES_ON, s"rxctl_${i}_resOn"),
+          toRegFieldRw(rxctl(i).tile.VREF, s"rxctl_${i}_vref")
         ) ++ (0 until 32).map((j: Int) =>
           toRegFieldRw(rxctl(i).shuffler(j), s"rxctl_${i}_shuffler_$j")
         ) ++ Seq(
           toRegFieldRw(rxctl(i).sample_negedge, s"rxctl_${i}_sampleNegedge"),
           // Where `rxDelay` was, a field nothing read, so no RX address
           // moves.
-          toRegFieldRw(rxctl(i).Dctrl, s"rxctl_${i}_dctrl")
+          toRegFieldRw(rxctl(i).tile.Dctrl, s"rxctl_${i}_dctrl")
         )
       }) ++ Seq(
         toRegFieldRw(debugTxTestMode, "debugTxTestMode"),
@@ -1962,7 +2119,37 @@ class UcieTLRegs(
           toRegFieldRw(debugTxctl.sample_negedge, "debugTxctlSampleNegedge")
         ),
         toRegFieldRw(rxAutoSeed, "rxAutoSeed"),
-        toRegFieldR(tlRxFifoOverflow, "tlRxFifoOverflow")
+        toRegFieldR(tlRxFifoOverflow, "tlRxFifoOverflow"),
+        // The duty-cycle correctors.
+        toRegFieldRw(dccMode, "dccMode"),
+        toRegFieldRw(dccBand, "dccBand"),
+        toRegFieldRw(dccCalParams.search, "dccCalSearch"),
+        toRegFieldRw(dccCalParams.timing, "dccCalTiming"),
+        toRegFieldRw(dccCalTxMask, "dccCalTxMask"),
+        toRegFieldRw(dccCalRxMask, "dccCalRxMask"),
+        RegField.w(1, dccCalStart, RegFieldDesc("dccCalStart", "")),
+        toRegFieldR(dcc.io.busy, "dccCalBusy"),
+        toRegFieldR(dcc.io.lane, "dccCalLane"),
+        toRegFieldR(dcc.io.groupActive.asUInt, "dccClkActive")
+      ) ++ txDcc.zipWithIndex.map { case (d, i) =>
+        toRegFieldRw(d, s"txDcc_$i")
+      } ++ rxDcc.zipWithIndex.map { case (d, i) =>
+        toRegFieldRw(d, s"rxDcc_$i")
+      } ++ (0 until numTxDcc).map(i =>
+        toRegFieldR(dccResult(i), s"txDccResult_$i")
+      ) ++ (0 until numRxctl).map(i =>
+        toRegFieldR(
+          if (rxDccLanes.contains(i))
+            dccResult(numTxDcc + rxDccLanes.indexOf(i))
+          else 0.U(dccResult(0).getWidth.W),
+          s"rxDccResult_$i"
+        )
+      ) ++ Seq(
+        // The P clock lane's last two words and its pattern SRAM select;
+        // see `PhyTestRegsIO`. At the end, so that no register before them
+        // moves.
+        toRegFieldR(applyShift(io.test.rxClkPWords), "rxClkPWords"),
+        toRegFieldRw(txClkPFromSram, "txClkPFromSram")
       )
 
       require(
@@ -1996,28 +2183,41 @@ class UcieController(
   private val retryW = digitalParams.logPhy.retryW
   val ucieDigital = LazyModule(new UcieDigitalTop(digitalParams))
 
-  // The controller's own controls, then the spec registers. One aligned window
-  // holds both ranges, so the offsets are from `UcieTLParams.address`.
+  // The controller's controls, then the spec registers, at offsets from
+  // `UcieTLParams.address`. With the D2D vendor block the spec registers take
+  // 32 KB but specBase is 16 KB aligned, so one AddressSet cannot hold them.
   import UcieController.{ctrlBase, specBase}
   val device = new SimpleDevice("ucie_controller", Seq("ucbbar,ucie"))
   val node = TLRegisterNode(
-    AddressSet.misaligned(params.address + ctrlBase, specBase - ctrlBase) :+
-      AddressSet(
+    AddressSet.misaligned(params.address + ctrlBase, specBase - ctrlBase) ++
+      AddressSet.misaligned(
         params.address + specBase,
-        regParams.allocation.regionSize - 1
+        regParams.allocation.regionSize
       ),
     device,
     "reg/control",
     beatBytes = beatBytes
   )
 
+  // UCIe interrupts, in UcieRegTop's source order. Off by default. They are
+  // raised on the sideband clock, so an SoC that connects them crosses them.
+  val intNode: Option[IntSourceNode] =
+    if (params.includeInterrupts)
+      Some(
+        IntSourceNode(IntSourcePortSimple(num = 1, sources = UcieIrqs.count))
+      )
+    else None
+
   override lazy val module = new UcieControllerImpl
   class UcieControllerImpl extends Impl {
     val io = IO(new Bundle {
       val chipFacingIo = new UcieDigitalTopChipIO(digitalParams.protocol)
+      // With separateDivClocks set, `clkRst` exists here as it does on
+      // UcieDigitalTop. Without it the `<>` below fails on a missing field.
       val phyFacingIo = new UcieDigitalTopPhyIO(
         digitalParams.logPhy.afe,
-        digitalParams.logPhy.sideband
+        digitalParams.logPhy.sideband,
+        digitalParams.logPhy.separateDivClocks
       )
     })
     private val top = ucieDigital.module
@@ -2043,8 +2243,21 @@ class UcieController(
       val controllerRst = RegInit(true.B)
       top.reset := reset.asBool || controllerRst
 
-      val (spec, _, _) =
-        UcieRegBlock.build(top.io.regBlockIo.get, reset, regParams, specBase)
+      val regBlockIo = top.io.regBlockIo.get
+      val (spec, irqs) =
+        UcieRegBlock.build(regBlockIo, reset, regParams, specBase)
+      intNode.foreach { n =>
+        val (ints, _) = n.out(0)
+        ints.zip(irqs.toSeq).foreach { case (i, s) => i := s }
+      }
+      // node.regmap, unlike UcieSharedRegMapper.attach, does not serve partner
+      // Register Access, so the target is tied off as in UcieRegTop. The
+      // partner times out, which sec 7.1 makes the completer's job to prevent.
+      regBlockIo.sidebandRegTarget.req.ready := false.B
+      regBlockIo.sidebandRegTarget.resp.valid := false.B
+      regBlockIo.sidebandRegTarget.resp.bits := 0.U.asTypeOf(
+        new SidebandRegTargetResp
+      )
       spec ++ Seq(
         ctrlBase -> Seq(
           RegField(1, linkReset, RegFieldDesc("ucieLinkReset", ""))
@@ -2170,26 +2383,41 @@ class UcieTL(
   val phyTestClockNode = ClockSourceNode(Seq(ClockSourceParameters()))
   val sidebandClockNode = ClockSourceNode(Seq(ClockSourceParameters()))
 
-  val ucieRegParams = UcieDigitalTopParams
-    .default()
-    .regs
+  val defaultUcieDigitalParams = UcieDigitalTopParams.default()
+  // The digital stack is built to this instance's Lane count, not the default.
+  // Otherwise a narrower build fails on a Vec length mismatch at the mainband
+  // handover. maxLinkWidth follows (UcieDigitalTopParams.validate)
+  val ucieAfeParams =
+    defaultUcieDigitalParams.logPhy.afe.copy(mbLanes = params.numLanes)
+  val ucieRegParams = defaultUcieDigitalParams.regs
     .copy(
       baseAddress = params.ucieRegsBaseAddress,
       numModules = 1,
+      maxLinkWidth = params.numLanes,
       includeRegNode = false,
       includeInterruptNode = false
     )
-  val ucieDigitalParams = {
-    val d = UcieDigitalTopParams.default()
-    d.copy(
-      regs = ucieRegParams,
-      logPhy = d.logPhy.copy(sim = params.sim)
-    )
-  }
+  // `Phy` derives txDivClk from the main clock and rxDivClk from the received
+  // forwarded clock, so the two mainband domains are separate here and the
+  // synchronisers are required. UcieDigitalTop keeps the single-lclk setup.
+  val ucieDigitalParams = defaultUcieDigitalParams.copy(
+    adapter = defaultUcieDigitalParams.adapter
+      .copy(sideband = params.controllerSidebandParams),
+    logPhy = defaultUcieDigitalParams.logPhy
+      .copy(
+        afe = ucieAfeParams,
+        separateDivClocks = true,
+        sideband = params.controllerSidebandParams
+      ),
+    regs = ucieRegParams
+  )
   val regs = LazyModule(new UcieTLRegs(params, UcieTL.regBeatBytes))
   val controller = LazyModule(
     new UcieController(params, UcieTL.regBeatBytes, ucieDigitalParams)
   )
+  // The interrupts come from the controller, which holds the UCIe register
+  // block.
+  val intNode = controller.intNode
 
   val device = new SimpleDevice("ucie", Seq("ucbbar,ucie"))
   // Manager node to send and acquire traffic to partner die
@@ -2307,6 +2535,7 @@ class UcieTL(
     // clock, to the PHY's dividers and PhyTest's lanes alike.
     phy.io.clkRst.txDividerRstb := clkRegs.module.io.txDividerRstb
     phy.io.clkRst.txClkGenRstb := clkRegs.module.io.txClkGenRstb
+    phy.io.clkRst.clkTileRstb := clkRegs.module.io.clkTileRstb
     phy.io.clkRst.rxDividerRstb := clkRegs.module.io.rxDividerRstb
     test.io.txDividerRstb := clkRegs.module.io.txDividerRstb
     test.io.rxDividerRstb := clkRegs.module.io.rxDividerRstb
@@ -2355,16 +2584,20 @@ class UcieTL(
     val selSbTl =
       !selUcie && !selMbTl && regs.module.io.sidebandMode === BandMode.tl
 
-    // Mainband crossings to and from the PHY's packet clocks (TX and RX
-    // divided clocks): PhyTest's from the PHY test clock, the controller's
-    // from the TX sideband clock. The PHY ends ignore the selects (which are
-    // on the PHY test clock): TX queues are always drained and RX queues
-    // always fed, so no select reaches their pointers on a packet clock. Only
-    // the selected controller's TX words reach the lanes; the rest are
-    // dropped, and the other RX sides get words not meant for them. (The TL
-    // path's RX queue is the exception; see there.) After changing a select,
-    // software resets the datapath, which empties every packet-clock queue at
-    // both ends.
+    // PhyTest and the TL path reach the packet clocks through async queues.
+    // The UCIe controller already runs on txDivClk and rxDivClk, so it goes to
+    // the pins directly; a FIFO there would cost a divided-clock cycle.
+
+    // The Tx word to the pins and the Rx word from them, named once so the
+    // pin drive and the fan-out read the same
+    val phyTxClean = Wire(new TxIO(params.numLanes))
+    val phyTxForAnalog = Wire(new TxIO(params.numLanes))
+    phyTxForAnalog := phyTxClean
+    phy.io.tx := phyTxForAnalog
+
+    val phyRxForDigital = Wire(new RxIO(params.numLanes))
+    phyRxForDigital := phy.io.rx
+
     val txTestFifo = Module(
       new AsyncQueue(new TxQueueWord(params.numLanes), params.queueParams)
     )
@@ -2415,33 +2648,61 @@ class UcieTL(
     txTestFifo.io.enq.bits.word := test.io.tx.bits
     txTestFifo.io.enq.bits.gapAfter := test.io.txGapAfter
     txTestFifo.io.enq.bits.continues := test.io.txContinues
+    txTestFifo.io.enq.bits.first := test.io.txFirst
     test.io.tx.ready := txTestFifo.io.enq.ready && txQueueRoom
-
-    val txUcieFifo =
-      Module(new AsyncQueue(new TxIO(params.numLanes), params.queueParams))
-    txUcieFifo.io.enq_clock := phy.io.clkRst.sbClk
-    txUcieFifo.io.enq_reset := phy.io.clkRst.sbRst
-    txUcieFifo.io.deq_clock := phy.io.clkRst.txDivClk
-    txUcieFifo.io.deq_reset := phy.io.clkRst.txDatapathRstSync
-    txUcieFifo.io.deq.ready := true.B
 
     val rxTestFifo =
       Module(new AsyncQueue(new RxIO(params.numLanes), params.queueParams))
-    rxTestFifo.io.enq.bits := phy.io.rx
-    rxTestFifo.io.enq.valid := true.B
+    rxTestFifo.io.enq.bits := phyRxForDigital
     rxTestFifo.io.enq_clock := phy.io.clkRst.rxDivClk
     rxTestFifo.io.enq_reset := phy.io.clkRst.rxDatapathRstSync
     rxTestFifo.io.deq_clock := phy.io.clkRst.phyTestClk
     rxTestFifo.io.deq_reset := phy.io.clkRst.phyTestRst
     test.io.rx <> rxTestFifo.io.deq
 
-    // PhyTest's crossings drop words silently when the PHY test clock is
-    // slower than the packet rate. That looks exactly like bit errors on the
-    // link, so flag it instead. PhyTest drains its RX queue whatever owns the
-    // mainband, so that flag is always armed. Its TX queue is empty between
-    // runs and bursts by design, so `TxClkGater` flags it, only when a word
-    // said more of its run follows; see there.
-    val selTestMb = !selUcie && !selMbTl
+    // Each select starts at a PhyTest clock flop, as a glitch of the selMbTl
+    // decode could reach a divided clock. Both take one, so they stay in step.
+    def regClockFlop(sel: Bool): Bool =
+      withClockAndReset(phy.io.clkRst.phyTestClk, phy.io.clkRst.phyTestRst) {
+        RegNext(sel, false.B)
+      }
+    val selUcieFlop = regClockFlop(selUcie)
+    val selMbTlFlop = regClockFlop(selMbTl)
+    // The controller select and mainband mode change only during configuration
+    // but qualify words in the divided-clock domains. A level synchroniser is
+    // the whole crossing, and it is required, as a select decides a 32 UI word.
+    val txSelUcie =
+      withClockAndReset(
+        phy.io.clkRst.txDivClk,
+        phy.io.clkRst.txDatapathRstSync
+      ) {
+        Sync3(selUcieFlop)
+      }
+    val txSelMbTl =
+      withClockAndReset(
+        phy.io.clkRst.txDivClk,
+        phy.io.clkRst.txDatapathRstSync
+      ) {
+        Sync3(selMbTlFlop)
+      }
+    val rxSelUcie =
+      withClockAndReset(
+        phy.io.clkRst.rxDivClk,
+        phy.io.clkRst.rxDatapathRstSync
+      ) {
+        Sync3(selUcieFlop)
+      }
+    val rxSelMbTl =
+      withClockAndReset(
+        phy.io.clkRst.rxDivClk,
+        phy.io.clkRst.rxDatapathRstSync
+      ) {
+        Sync3(selMbTlFlop)
+      }
+
+    // A slow PHY test clock drops words, which looks like bit errors, so flag
+    // it. The RX queue is always fed; TX underflow is flagged by `TxClkGater`.
+    rxTestFifo.io.enq.valid := true.B
     regs.module.io.rxTestFifoOverflow := withClockAndReset(
       phy.io.clkRst.rxDivClk,
       phy.io.clkRst.rxDatapathRstSync.asAsyncReset
@@ -2449,111 +2710,101 @@ class UcieTL(
       PhyTest.overflowFlag(rxTestFifo.io.enq.ready)
     }
 
-    val rxUcieFifo =
-      Module(new AsyncQueue(new RxIO(params.numLanes), params.queueParams))
-    rxUcieFifo.io.enq.bits := phy.io.rx
-    rxUcieFifo.io.enq.valid := true.B
-    rxUcieFifo.io.enq_clock := phy.io.clkRst.rxDivClk
-    rxUcieFifo.io.enq_reset := phy.io.clkRst.rxDatapathRstSync
-    rxUcieFifo.io.deq_clock := phy.io.clkRst.sbClk
-    rxUcieFifo.io.deq_reset := phy.io.clkRst.sbRst
-    // The PHY cannot be held off, so a full queue loses an RX word. That
-    // happens when the RX divided clock is faster than the TX sideband clock
-    // the controller drains on (1 GHz at 32 GT/s, against 800 MHz). Flag it
-    // instead of dropping words silently.
-    //
-    // Only while the controller owns the lanes. Before then the queue gets
-    // PhyTest or TL path traffic at any rate and may be full. So the check
-    // arms at a datapath reset with the controller selected (the order
-    // software switches in) and disarms on the first cycle it is not. It also
-    // waits for the queue's first ready: ready is low for a few cycles after
-    // the reset, until the ends handshake and the partner forwards a clock,
-    // and that is not overflow.
-    regs.module.io.controllerRxFifoOverflow := withClockAndReset(
-      phy.io.clkRst.rxDivClk,
-      phy.io.clkRst.rxDatapathRstSync.asAsyncReset
-    ) {
-      val selectedSinceReset = RegInit(true.B)
-      when(!selUcie) { selectedSinceReset := false.B }
-      val rxUcieFifoPrimed = RegInit(false.B)
-      when(rxUcieFifo.io.enq.ready) { rxUcieFifoPrimed := true.B }
-      val overflow = selUcie && selectedSinceReset && rxUcieFifoPrimed &&
-        !rxUcieFifo.io.enq.ready
-      block(Verification) {
-        block(Verification.Assert) {
-          assert(
-            !overflow,
-            "UcieTL: the controller's RX queue overflowed; the PHY's packet " +
-              "clock is faster than the sideband clock the controller runs on"
-          )
-        }
-      }
-      // And on silicon, where nothing asserts.
-      val flag = RegInit(false.B)
-      when(overflow) { flag := true.B }
-      flag
-    }
+    // The controller has no RX queue on rxDivClk, so this flag always reads 0.
+    regs.module.io.controllerRxFifoOverflow := false.B
 
     // The UCIe controller, on the TX sideband clock with its register block.
     val ucieDigital = controller.module
-    // The rate training negotiated. The table in the clock register block
-    // translates it into analog controls. Software decides what each entry
-    // means, so a change in how the part is clocked needs no RTL change.
-    clkRegs.module.io.freqSel := ucieDigital.io.phyFacingIo.ctrl.freqSel.asUInt
+
+    // The Chisel PHY's codes come from the PhyTest registers, so the
+    // hardware side trains on them as they are
+    val defaultTuner = Module(new DefaultTuner(ucieAfeParams))
+    ucieDigital.io.phyFacingIo.tuner <> defaultTuner.io
+
+    // The controller's PHY controls and mainband words, mapped onto the
+    // Chisel PHY. The tile settings stay PhyTest's, gated by the controller
+    // only while it is selected.
+    val signals = Module(
+      new PhySignalTranslation(params.numLanes, ucieAfeParams)
+    )
+    signals.io.ctlSel := selUcie
+    signals.io.analog <> ucieDigital.io.phyFacingIo.phy
+    signals.io.txctlIn := regs.module.io.phy.txctl
+    signals.io.rxctlIn := regs.module.io.phy.rxctl
+    // Overrides the tile controls of the bulk connect above
+    phy.io.regs.txctl := signals.io.txctlOut
+    phy.io.regs.rxctl := signals.io.rxctlOut
+
+    // The rate that link training settled on, from the LTSM. The clock
+    // register block maps it to analog controls. Which entry means what is
+    // software's choice, so a bringup clocking change needs no RTL change.
+    clkRegs.module.io.freqSel := ucieDigital.io.phyFacingIo.phy.freqSel.asUInt
     clkRegs.module.io.pllLock := Cat(
       phy.io.clkRst.pll12Lock,
       phy.io.clkRst.pll8Lock
     )
-    // And back: that block's clock status, in place of the PLL lock and
-    // clocks-ungated status a PHY reports. It crosses as held levels, two
-    // flops per bit, like the lock into that block. Lock must be for the rate
-    // requested now: during a rate change, status for the old rate arrives
-    // for a few more cycles and would let training continue before the
-    // clocks move. So lock drops the cycle the request changes. It counts only
-    // after holding for `lockHoldCycles`, since a multi-bit level can arrive
-    // skewed for a cycle.
+    // The clock register block reports lock and ungated status in place of a
+    // PHY. Lock drops the cycle the requested rate changes, as the old rate's
+    // answer is still crossing, and counts only after `lockHoldCycles` held.
     withClockAndReset(phy.io.clkRst.sbClk, phy.io.clkRst.sbRst) {
-      def sync[T <: Data](x: T): T =
-        RegNext(RegNext(x, 0.U.asTypeOf(x)), 0.U.asTypeOf(x))
       val lockHoldCycles = 4
-      val ready = sync(clkRegs.module.io.clksReady)
-      val readyFreqSel = sync(clkRegs.module.io.clksReadyFreqSel)
+      val ready = Sync3(clkRegs.module.io.clksReady)
+      // From a flop; ready, the rate match and the hold keep a torn word out.
+      val readyFreqSel = Sync3.word(clkRegs.module.io.clksReadyFreqSel)
       val lockNow = ready &&
-        readyFreqSel === ucieDigital.io.phyFacingIo.ctrl.freqSel.asUInt
+        readyFreqSel === ucieDigital.io.phyFacingIo.phy.freqSel.asUInt
       val lockHeld = RegInit(0.U(log2Ceil(lockHoldCycles + 1).W))
       when(!lockNow) {
         lockHeld := 0.U
       }.elsewhen(lockHeld =/= lockHoldCycles.U) {
         lockHeld := lockHeld + 1.U
       }
-      ucieDigital.io.phyFacingIo.status.pllLock :=
-        lockNow && lockHeld === lockHoldCycles.U
-      ucieDigital.io.phyFacingIo.status.clocksUngatedAndStable :=
-        sync(clkRegs.module.io.clksUngated)
+      signals.io.pllLock := lockNow && lockHeld === lockHoldCycles.U
     }
-    // The PHY has no TX self-calibration steps yet, so there is never any
-    // left to do.
-    ucieDigital.io.phyFacingIo.status.txSelfCalDone := true.B
 
+    // The chip-facing receive buffer is in an SoC that is not present here, and
+    // the TileLink nodes carry their own backpressure, so nothing can overflow.
+    // It reaches Error Log uncorrectable bit 1, so the tie-off is explicit.
+    ucieDigital.io.chipFacingIo.rxOverflow := false.B
+
+    // The digital's mainband clocks are the PHY's own. They go to RDI as txLclk
+    // and rxLclk, so this is the one place that binds them to a source. The
+    // digital makes their resets, so a PhyTest datapath reset stays here.
+    ucieDigital.io.phyFacingIo.clkRst.foreach { divClk =>
+      divClk.txDivClk := phy.io.clkRst.txDivClk
+      divClk.rxDivClk := phy.io.clkRst.rxDivClk
+    }
+
+    // phyFacing TX is on txDivClk already, so it reaches the PHY pins without a
+    // crossing. PhyTest words still use txTestFifo. The PHY takes a word every
+    // txDivClk edge and has no ready, so the accept is unconditional here.
     val digiToPhyTx = ucieDigital.io.phyFacingIo.mainbandLink.tx
-    txUcieFifo.io.enq.valid := digiToPhyTx.valid
-    txUcieFifo.io.enq.bits.data := digiToPhyTx.bits.data
-    txUcieFifo.io.enq.bits.valid := digiToPhyTx.bits.valid
-    txUcieFifo.io.enq.bits.track := digiToPhyTx.bits.trk
-    txUcieFifo.io.enq.bits.clkp := digiToPhyTx.bits.clkP
-    txUcieFifo.io.enq.bits.clkn := digiToPhyTx.bits.clkN
-    digiToPhyTx.ready := txUcieFifo.io.enq.ready
-
     val digiToPhyRx = ucieDigital.io.phyFacingIo.mainbandLink.rx
-    digiToPhyRx.bits.data := rxUcieFifo.io.deq.bits.data
-    digiToPhyRx.bits.valid := rxUcieFifo.io.deq.bits.valid
-    digiToPhyRx.bits.trk := rxUcieFifo.io.deq.bits.track
-    // TODO: RxIO has no clkp/clkn; use the forwarded-clock patterns until sampled clkP/clkN exist.
-    // Need them for training and link bringup.
-    digiToPhyRx.bits.clkP := "h55555555".U
-    digiToPhyRx.bits.clkN := "haaaaaaaa".U
-    digiToPhyRx.valid := rxUcieFifo.io.deq.valid
-    rxUcieFifo.io.deq.ready := digiToPhyRx.ready
+    signals.io.mbTx := digiToPhyTx.bits
+    val digiTxAsTxIo = signals.io.phyTx
+    digiToPhyTx.ready := txSelUcie
+    // phyFacing RX is taken off the PHY pins in the rxDivClk domain. PhyTest
+    // reads a crossed copy through rxTestFifo. sec 10.1.2 forbids back pressure
+    // on the receive main data path, so nothing here can stall or needs a FIFO.
+    signals.io.phyRx := phyRxForDigital
+    digiToPhyRx.bits := signals.io.mbRx
+    signals.io.rxClock := phy.io.clkRst.rxDivClk
+    signals.io.rxReset := phy.io.clkRst.rxDatapathRstSync
+    // One word per rxDivClk edge, as the PHY delivers. It has no valid of its
+    // own, and a parked clock produces no edges.
+    digiToPhyRx.valid := rxSelUcie
+    // sec 10.1.2 allows no back pressure from the Adapter to the Physical Layer
+    // on the main data path. Nothing downstream can hold a word, so a low ready
+    // is a dropped word, not a stall.
+    withClockAndReset(
+      phy.io.clkRst.rxDivClk,
+      phy.io.clkRst.rxDatapathRstSync
+    ) {
+      assert(
+        !digiToPhyRx.valid || digiToPhyRx.ready,
+        "the mainband receive path must never back pressure the PHY"
+      )
+    }
 
     // Sideband TL link: in `tl` sideband mode, the framed TL packets that a
     // `tl` mainband spreads across its lanes are shifted out of the sideband
@@ -2751,8 +3002,9 @@ class UcieTL(
       )
 
       // chipFacing TX: route the same framed data into ucieDigital (ucie
-      // mode), crossing childClock -> TX sideband clock. Only the protocol data
-      // crosses (no track/clkp/clkn/valid lanes).
+      // mode), crossing childClock -> txDivClk, the clock of mainbandTx.
+      // Only the protocol data crosses (no track/clkp/clkn/valid lanes).
+      val digitalClkRst = ucieDigital.io.chipFacingIo.clkRst
       val txAQ = Module(
         new AsyncQueue(
           chiselTypeOf(ucieDigital.io.chipFacingIo.mainbandTx.bits),
@@ -2767,8 +3019,8 @@ class UcieTL(
       txAQ.io.enq.bits.data := txFramedData.asTypeOf(txAQ.io.enq.bits.data)
       txAQ.io.enq_clock := childClock
       txAQ.io.enq_reset := childReset
-      txAQ.io.deq_clock := phy.io.clkRst.sbClk
-      txAQ.io.deq_reset := phy.io.clkRst.sbRst
+      txAQ.io.deq_clock := digitalClkRst.txDivClk
+      txAQ.io.deq_reset := digitalClkRst.txDivRst
       ucieDigital.io.chipFacingIo.mainbandTx.valid := txAQ.io.deq.valid
       ucieDigital.io.chipFacingIo.mainbandTx.bits := txAQ.io.deq.bits
       txAQ.io.deq.ready := ucieDigital.io.chipFacingIo.mainbandTx.ready
@@ -2821,13 +3073,11 @@ class UcieTL(
       val rxTlFifo =
         Module(new AsyncQueue(new RxIO(params.numLanes), params.queueParams))
       val validFramer = Module(new ValidFramer(params.numLanes))
-      rxTlFifo.io.enq.bits := phy.io.rx
-      // Unlike the PHY's other RX queues, fed only in `tl` mode. Its output is
-      // decoded into TL requests on the bus, so another controller's words
-      // must never reach it. The select comes from the PHY test clock, so a
-      // change on an edge can corrupt this queue's pointers. The datapath
-      // reset software issues after the change fixes them.
-      rxTlFifo.io.enq.valid := selMbTl
+      rxTlFifo.io.enq.bits := phyRxForDigital
+      rxTlFifo.io.enq.bits.clkp := 0.U
+      // Fed only in `tl` mode, since its words become TL requests on the bus
+      // and another controller's words must never reach it.
+      rxTlFifo.io.enq.valid := rxSelMbTl
       rxTlFifo.io.enq_clock := phy.io.clkRst.rxDivClk
       rxTlFifo.io.enq_reset := phy.io.clkRst.rxDatapathRstSync
       rxTlFifo.io.deq <> validFramer.io.phy
@@ -2842,12 +3092,12 @@ class UcieTL(
         phy.io.clkRst.rxDatapathRstSync.asAsyncReset
       ) {
         val selectedSinceReset = RegInit(true.B)
-        when(!selMbTl) { selectedSinceReset := false.B }
+        when(!rxSelMbTl) { selectedSinceReset := false.B }
         val primed = RegInit(false.B)
         when(rxTlFifo.io.enq.ready) { primed := true.B }
         val flag = RegInit(false.B)
         when(
-          selMbTl && selectedSinceReset && primed && !rxTlFifo.io.enq.ready
+          rxSelMbTl && selectedSinceReset && primed && !rxTlFifo.io.enq.ready
         ) {
           flag := true.B
         }
@@ -2859,19 +3109,28 @@ class UcieTL(
       rxDBuffer.io.enq.valid := false.B
 
       // chipFacing RX: ucieDigital's 512b (ucie mode) feeds the credit path,
-      // crossing TX sideband clock -> childClock. Muxed with the tl-path
-      // ValidFramer output by mode.
+      // crossing rxDivClk -> childClock. Muxed with the tl-path ValidFramer
+      // output by mode. The select is the copy synchronised into rxDivClk.
       val rxAQ = Module(
         new AsyncQueue(
           chiselTypeOf(ucieDigital.io.chipFacingIo.mainbandRx.bits),
           params.queueParams
         )
       )
-      rxAQ.io.enq.valid := ucieDigital.io.chipFacingIo.mainbandRx.valid && selUcie
+      rxAQ.io.enq.valid :=
+        ucieDigital.io.chipFacingIo.mainbandRx.valid && rxSelUcie
       rxAQ.io.enq.bits := ucieDigital.io.chipFacingIo.mainbandRx.bits
-      ucieDigital.io.chipFacingIo.mainbandRx.ready := rxAQ.io.enq.ready && selUcie
-      rxAQ.io.enq_clock := phy.io.clkRst.sbClk
-      rxAQ.io.enq_reset := phy.io.clkRst.sbRst
+      // sec 10.1.2 allows no back pressure in the receive direction, so
+      // mainbandRx is Valid with no ready. The queue must absorb every beat, or
+      // the beat is lost. Checked on the enqueue clock, rxDivClk.
+      withClockAndReset(digitalClkRst.rxDivClk, digitalClkRst.rxDivRst) {
+        assert(
+          !rxAQ.io.enq.valid || rxAQ.io.enq.ready,
+          "chipFacing RX queue overflowed: sec 10.1.2 forbids back pressure, so this beat is lost"
+        )
+      }
+      rxAQ.io.enq_clock := digitalClkRst.rxDivClk
+      rxAQ.io.enq_reset := digitalClkRst.rxDivRst
       rxAQ.io.deq_clock := childClock
       rxAQ.io.deq_reset := childReset
       rxAQ.io.deq.ready := selUcie
@@ -2947,11 +3206,8 @@ class UcieTL(
       tlTxWord.clkp := regs.module.io.test.txClkP
       tlTxWord.clkn := regs.module.io.test.txClkN
 
-      // Every word on the lanes comes from `TxClkGater`: the selected
-      // controller's next queued word or, between those, one of its own (idle,
-      // with the clock running or gated). Each controller queues only words
-      // that carry something, so nothing waits behind idle words. The other
-      // controllers' queues are drained and their words dropped.
+      // PhyTest and the TL path go through `TxClkGater`, which fills the gaps
+      // between their queued words. An unselected queue is drained and dropped.
       val txGater = withClockAndReset(
         phy.io.clkRst.txDivClk,
         phy.io.clkRst.txDatapathRstSync.asAsyncReset
@@ -2961,70 +3217,71 @@ class UcieTL(
         q.word := w
         q.gapAfter := false.B
         q.continues := false.B
+        q.first := false.B
         q
       }
-      txGater.io.in.valid := Mux(
-        selMbTl,
-        txTlFifo.io.deq.valid,
-        Mux(selUcie, txUcieFifo.io.deq.valid, txTestFifo.io.deq.valid)
-      )
-      txGater.io.in.bits := Mux(
-        selMbTl,
-        queued(tlTxWord),
-        Mux(selUcie, queued(txUcieFifo.io.deq.bits), txTestFifo.io.deq.bits)
-      )
-      txTlFifo.io.deq.ready := !selMbTl || txGater.io.in.ready
-      txUcieFifo.io.deq.ready := !selUcie || txGater.io.in.ready
-      txTestFifo.io.deq.ready := !selTestMb || txGater.io.in.ready
-      // PhyTest's bands gate on `txClkGate`. The controller gates once it has
-      // negotiated strobe mode and reached ACTIVE. Either can change at any
-      // time, so the gate crosses into the packet clock through a
-      // synchronizer. The rest are quasi-static registers shared by every
-      // controller.
+      val txSelTestMb = !txSelMbTl && !txSelUcie
+      txGater.io.in.valid :=
+        Mux(txSelMbTl, txTlFifo.io.deq.valid, txTestFifo.io.deq.valid)
+      txGater.io.in.bits :=
+        Mux(txSelMbTl, queued(tlTxWord), txTestFifo.io.deq.bits)
+      txTlFifo.io.deq.ready := !txSelMbTl || txGater.io.in.ready
+      txTestFifo.io.deq.ready := !txSelTestMb || txGater.io.in.ready
+      // `txClkGate` can change at any time, so it gets a synchronizer. The
+      // rest are quasi-static registers.
+      //
+      // The synchronizer resets with its source, on the PHY test reset, so the
+      // clock lanes are known when the TX clock first starts and a datapath
+      // reset leaves the gate as set. That reset releases on the PHY test
+      // clock, not `txDivClk`. This is safe, as `txClkGate` resets with it, so
+      // every flop is 0 as it releases and none changes. Static timing needs
+      // an exception for its recovery and removal checks.
       val testRegs = regs.module.io.test
-      val gateNow = Mux(
-        selUcie,
-        ucieDigital.io.phyFacingIo.ctrl.mbTxClkGate,
-        testRegs.txClkGate
-      )
       txGater.io.gate := withClockAndReset(
         phy.io.clkRst.txDivClk,
-        phy.io.clkRst.txDatapathRstSync.asAsyncReset
-      ) { freechips.rocketchip.util.SynchronizerShiftReg(gateNow, 2) }
+        phy.io.clkRst.phyTestRst.asAsyncReset
+      ) {
+        freechips.rocketchip.util.AsyncResetSynchronizerShiftReg(
+          testRegs.txClkGate,
+          2,
+          0
+        )
+      }
       txGater.io.preamble := testRegs.txClkPreamble
       txGater.io.postamble := testRegs.txClkPostamble
       txGater.io.idlePackets := testRegs.txIdlePackets
       txGater.io.parkAlternate := testRegs.txClkParkAlternate
       txGater.io.clkP := testRegs.txClkP
       txGater.io.clkN := testRegs.txClkN
-      // What each controller sends between words: valid low and the data
-      // lanes at zero, and track as that controller runs it.
+      // Between words: valid low, data lanes at zero, track as the path runs it.
       txGater.io.fill := 0.U.asTypeOf(txGater.io.fill)
       txGater.io.fill.track := Mux(
-        selMbTl,
+        txSelMbTl,
         "h55555555".U,
         Mux(
-          selUcie,
-          testRegs.txClkP,
-          Mux(
-            testRegs.txTrackClk &&
-              testRegs.txValidLaneSel =/= Phy
-                .trackValidLaneSel(params.numLanes)
-                .U,
-            testRegs.txTrackWord,
-            0.U
-          )
+          testRegs.txTrackClk &&
+            testRegs.txValidLaneSel =/= Phy
+              .trackValidLaneSel(params.numLanes)
+              .U,
+          testRegs.txTrackWord,
+          0.U
         )
       )
       regs.module.io.txTestFifoUnderflow := txGater.io.underflow
 
-      phy.io.tx := txGater.io.out
+      // The UCIe controller skips the gater, since it makes its own clock and
+      // idle words on txDivClk (`MainbandClockWaveform`).
+      phyTxClean := Mux(
+        txSelUcie,
+        Mux(digiToPhyTx.valid, digiTxAsTxIo, 0.U.asTypeOf(phyTxClean)),
+        txGater.io.out
+      )
       // Or the clock lanes skip the queues and the gating altogether. The
       // words are held registers, so like the selects above they need no
       // synchronizer.
       when(regs.module.io.txClkDirect) {
-        phy.io.tx.clkp := regs.module.io.test.txClkP
-        phy.io.tx.clkn := regs.module.io.test.txClkN
+        phyTxClean.clkp := regs.module.io.test.txClkP
+        phyTxClean.clkn := regs.module.io.test.txClkN
       }
 
       val rxCreditValid =
@@ -3054,8 +3311,6 @@ class UcieTL(
 }
 
 trait CanHavePeripheryUcieTL { this: BaseSubsystem =>
-  private val portName = "ucie"
-
   private val pbus = locateTLBusWrapper(PBUS)
   private val sbus = locateTLBusWrapper(SBUS)
 

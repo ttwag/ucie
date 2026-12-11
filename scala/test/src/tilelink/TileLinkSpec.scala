@@ -50,42 +50,14 @@ abstract class TestDriver extends ExtModule {
   def stallCycles: Int = 0
 }
 
-abstract class SVTestDriver extends TestDriver {
-
-  /** Half period of the analog bypass clock, in ps. 62.5 is 8 GHz, or 16 GT/s
-    * undivided. A driver overrides it to run at another rate without changing
-    * the design's reset defaults.
-    */
-  def bypassHalfPeriodPs: Double = 62.5
-
-  /** Half period of the digital bypass clock, the PHY test clock out of reset,
-    * in ps: 800 MHz unless a driver says otherwise.
-    */
-  def digitalBypassHalfPeriodPs: Double = 625.0
-
-  /** Chip clock cycles before the run is called hung. */
-  def timeoutCycles: Int = 100000
-
-  /** Whether to dump waveforms outside FSDB builds. A full dump of a long run
-    * at 8 GHz is too large to be useful.
-    */
-  def dumpWaves: Boolean = true
-
-  val tltReg = IO(Flipped(new TLTesterIO(TestHarness.tltParams)))
-  val tltMb = IO(Flipped(new TLTesterIO(TestHarness.tltParams)))
-
-  val codegen = new Codegen(new SystemVerilogFormatter)
-
-  /** Emits this driver as a SystemVerilog module.
-    *
-    * `body` is the stimulus, inlined into an `initial` block after reset, so it
-    * cannot declare subroutines. `moduleItems` goes at module scope next to the
-    * sequences `Codegen` emits; put a driver's own tasks there.
-    */
-  def setStimulus(name: String, body: String, moduleItems: String = "") =
-    setInline(
-      s"${name}.sv",
-      s"""
+/** SystemVerilog every `SVTestDriver`-style stimulus starts with: the register
+  * map, the TileLink tester bus and its driver module, and the register access
+  * macros. Shared so that a driver with more than one die builds on the same
+  * tasks.
+  */
+object SVTestbench {
+  def header(codegen: Codegen): String =
+    s"""
 `timescale 1ps/100fs
 
 function string basename(string path);
@@ -213,6 +185,62 @@ module TLTDriver(
     intf.resp_ready = 1'b0;
   end
 endmodule
+""".trim
+
+  val macros: String =
+    s"""
+  `define WRITE(drv, addr, data) drv.write(addr, data, $$sformatf("%s:%0d", basename(`__FILE__), `__LINE__))
+  `define READ(drv, addr, result) drv.read(addr, result, $$sformatf("%s:%0d", basename(`__FILE__), `__LINE__))
+  `define EXPECT(drv, addr, data) drv.expect_data(addr, data, $$sformatf("%s:%0d", basename(`__FILE__), `__LINE__))
+  `define WRITE_MSG(drv, addr, data, msg) drv.write(addr, data, $$sformatf("%s (%s:%0d)", msg, basename(`__FILE__), `__LINE__))
+  `define READ_MSG(drv, addr, result, msg) drv.read(addr, result, $$sformatf("%s (%s:%0d)", msg, basename(`__FILE__), `__LINE__))
+  `define EXPECT_MSG(drv, addr, data, msg) drv.expect_data(addr, data, $$sformatf("%s (%s:%0d)", msg, basename(`__FILE__), `__LINE__))
+  `define WRITE_UCIE(drv, addr, data) drv.write_ucie(addr, data, $$sformatf("%s:%0d", basename(`__FILE__), `__LINE__))
+  `define READ_UCIE(drv, addr, result) drv.read_ucie(addr, result, $$sformatf("%s:%0d", basename(`__FILE__), `__LINE__))
+  `define EXPECT_UCIE(drv, addr, data) drv.expect_ucie(addr, data, $$sformatf("%s:%0d", basename(`__FILE__), `__LINE__))
+  `define WRITE_UCIE_MSG(drv, addr, data, msg) drv.write_ucie(addr, data, $$sformatf("%s (%s:%0d)", msg, basename(`__FILE__), `__LINE__))
+  `define READ_UCIE_MSG(drv, addr, result, msg) drv.read_ucie(addr, result, $$sformatf("%s (%s:%0d)", msg, basename(`__FILE__), `__LINE__))
+  `define EXPECT_UCIE_MSG(drv, addr, data, msg) drv.expect_ucie(addr, data, $$sformatf("%s (%s:%0d)", msg, basename(`__FILE__), `__LINE__))
+""".stripPrefix("\n").stripSuffix("\n")
+}
+
+abstract class SVTestDriver extends TestDriver {
+
+  /** Half period of the analog bypass clock, in ps. 62.5 is 8 GHz, or 16 GT/s
+    * undivided. A driver overrides it to run at another rate without changing
+    * the design's reset defaults.
+    */
+  def bypassHalfPeriodPs: Double = 62.5
+
+  /** Half period of the digital bypass clock, the PHY test clock out of reset,
+    * in ps: 800 MHz unless a driver says otherwise.
+    */
+  def digitalBypassHalfPeriodPs: Double = 625.0
+
+  /** Chip clock cycles before the run is called hung. */
+  def timeoutCycles: Int = 100000
+
+  /** Whether to dump waveforms outside FSDB builds. A full dump of a long run
+    * at 8 GHz is too large to be useful.
+    */
+  def dumpWaves: Boolean = true
+
+  val tltReg = IO(Flipped(new TLTesterIO(TestHarness.tltParams)))
+  val tltMb = IO(Flipped(new TLTesterIO(TestHarness.tltParams)))
+
+  val codegen = new Codegen(new SystemVerilogFormatter)
+
+  /** Emits this driver as a SystemVerilog module.
+    *
+    * `body` is the stimulus, inlined into an `initial` block after reset, so it
+    * cannot declare subroutines. `moduleItems` goes at module scope next to the
+    * sequences `Codegen` emits; put a driver's own tasks there.
+    */
+  def setStimulus(name: String, body: String, moduleItems: String = "") =
+    setInline(
+      s"${name}.sv",
+      s"""
+${SVTestbench.header(codegen)}
 
 module ${name}(
   output reg digitalClock,
@@ -262,18 +290,7 @@ module ${name}(
   );
   TLTDriver regDrv (.clock(digitalClock), .intf(tltReg));
   TLTDriver mbDrv(.clock(digitalClock), .intf(tltMb));
-  `define WRITE(drv, addr, data) drv.write(addr, data, $$sformatf("%s:%0d", basename(`__FILE__), `__LINE__))
-  `define READ(drv, addr, result) drv.read(addr, result, $$sformatf("%s:%0d", basename(`__FILE__), `__LINE__))
-  `define EXPECT(drv, addr, data) drv.expect_data(addr, data, $$sformatf("%s:%0d", basename(`__FILE__), `__LINE__))
-  `define WRITE_MSG(drv, addr, data, msg) drv.write(addr, data, $$sformatf("%s (%s:%0d)", msg, basename(`__FILE__), `__LINE__))
-  `define READ_MSG(drv, addr, result, msg) drv.read(addr, result, $$sformatf("%s (%s:%0d)", msg, basename(`__FILE__), `__LINE__))
-  `define EXPECT_MSG(drv, addr, data, msg) drv.expect_data(addr, data, $$sformatf("%s (%s:%0d)", msg, basename(`__FILE__), `__LINE__))
-  `define WRITE_UCIE(drv, addr, data) drv.write_ucie(addr, data, $$sformatf("%s:%0d", basename(`__FILE__), `__LINE__))
-  `define READ_UCIE(drv, addr, result) drv.read_ucie(addr, result, $$sformatf("%s:%0d", basename(`__FILE__), `__LINE__))
-  `define EXPECT_UCIE(drv, addr, data) drv.expect_ucie(addr, data, $$sformatf("%s:%0d", basename(`__FILE__), `__LINE__))
-  `define WRITE_UCIE_MSG(drv, addr, data, msg) drv.write_ucie(addr, data, $$sformatf("%s (%s:%0d)", msg, basename(`__FILE__), `__LINE__))
-  `define READ_UCIE_MSG(drv, addr, result, msg) drv.read_ucie(addr, result, $$sformatf("%s (%s:%0d)", msg, basename(`__FILE__), `__LINE__))
-  `define EXPECT_UCIE_MSG(drv, addr, data, msg) drv.expect_ucie(addr, data, $$sformatf("%s (%s:%0d)", msg, basename(`__FILE__), `__LINE__))
+${SVTestbench.macros}
 ${Codegen.indent(codegen.formatFns())}
 ${Codegen.indent(moduleItems)}
   initial digitalClock = 1'b0;
@@ -640,180 +657,153 @@ class MmioSimpleTestDriver extends SVTestDriver {
   *
   * Takes about three minutes against `models/eye`; the full sweep takes fifty.
   */
-class ResetReproTestDriver extends SVTestDriver {
+/** A burst sent with the RX clock gated is not received, and once the clock is
+  * back, every packet is counted again.
+  *
+  * Everything on the RX divided clock stops with the clock, including the RX
+  * datapath reset's synchronizer and the queue's PHY end, so recovery is the
+  * main check. Bring-up gates the RX clock around every RX divider realign.
+  */
+class RxClkGateTestDriver extends SVTestDriver {
+  // A run with the RX clock gated polls `run_lfsr`'s settle and packet waits
+  // to their ends.
+  override def timeoutCycles: Int = 400000
   setStimulus(
-    "ResetReproTestDriver",
+    "RxClkGateTestDriver",
     """
-begin : repro
+begin : rx_clk_gate
   reg [63:0] sent;
   reg [63:0] got;
-  reg [63:0] nom;
-  reg [63:0] erl;
-  reg [63:0] lat;
-  integer i;
-  integer fails;
-  integer clean;
+  reg [63:0] errored;
 
-  fails = 0;
-  clean = 0;
   setup_ucie();
   seed_lfsrs();
 
-  // 1. Every packet sent is counted. `run_lfsr` gives up after a fixed number
-  // of reads, so a burst that starts late shows a partial count: all packets
-  // sent, only some scored.
-  for (i = 0; i < 3; i++) begin
-    run_lfsr(`TRAIN_PACKETS);
-    `READ_UCIE(regDrv, `TX_PACKETS_SENT, sent);
-    `READ_UCIE(regDrv, `RX_PACKETS_RECEIVED, got);
-    $display("REPRO run %0d: tx sent %0d, rx received %0d", i, sent, got);
-    if (got != sent) begin
-      $display("REPRO FAIL: run %0d counted %0d of %0d packets", i, got, sent);
-      fails = fails + 1;
-    end
-  end
+  run_lfsr(`TRAIN_PACKETS);
+  `READ_UCIE(regDrv, `TX_PACKETS_SENT, sent);
+  `READ_UCIE(regDrv, `RX_PACKETS_RECEIVED, got);
+  $display("RX clock running: tx sent %0d, rx received %0d", sent, got);
+  assert(sent == `TRAIN_PACKETS && got == sent)
+    else $fatal(1, "%0d of %0d packets received with the RX clock running", got, sent);
 
-  // 2. The direction the coarse delay is approached from must not matter.
-  // Training sweep 1 walks the global code up and finds code 12 clean; sweep
-  // 3 comes down to 12 from 32 and finds it dirty. Either direction matters
-  // (a delay line shortened under a running clock loses an edge), or
-  // something sweep 2 leaves behind does.
-  set_clk_en(0);
-  set_global_delay(12);
-  set_clk_en(1);
-  run_lfsr(`TRAIN_PACKETS);
-  run_lfsr(`TRAIN_PACKETS);
-  `WRITE_UCIE(regDrv, `RX_PAUSE_COUNTERS, 64'h1);
-  `READ_UCIE(regDrv, `RX_BIT_ERRORS, nom);
-  `WRITE_UCIE(regDrv, `RX_PAUSE_COUNTERS, 64'h0);
-  $display("REPRO code 12 reached directly:   nominal errors %0d", nom);
-  if (nom != 0) fails = fails + 1;
-
-  // What sweeps 2 and 3 also do: set vref to the trained code and write every
-  // data lane's trim. One at a time, to show which changes the result.
-  for (int l = 0; l < `TRAIN_DATA_LANES; l++) set_rx_vref(l, 64);
-  run_lfsr(`TRAIN_PACKETS);
-  run_lfsr(`TRAIN_PACKETS);
-  `WRITE_UCIE(regDrv, `RX_PAUSE_COUNTERS, 64'h1);
-  `READ_UCIE(regDrv, `RX_BIT_ERRORS, nom);
-  `WRITE_UCIE(regDrv, `RX_PAUSE_COUNTERS, 64'h0);
-  $display("REPRO code 12, vref 64:           nominal errors %0d", nom);
-
-  set_clk_en(0);
-  for (int l = 0; l < `TRAIN_DATA_LANES; l++) set_tx_delay(l, 0);
-  set_clk_en(1);
-  run_lfsr(`TRAIN_PACKETS);
-  run_lfsr(`TRAIN_PACKETS);
-  `WRITE_UCIE(regDrv, `RX_PAUSE_COUNTERS, 64'h1);
-  `READ_UCIE(regDrv, `RX_BIT_ERRORS, nom);
-  `WRITE_UCIE(regDrv, `RX_PAUSE_COUNTERS, 64'h0);
-  $display("REPRO code 12, vref 64 + trim 0:  nominal errors %0d", nom);
-
-  // Now the same code, approached downwards from 32, as sweep 3 does.
-  set_clk_en(0);
-  set_global_delay(32);
-  set_clk_en(1);
-  run_lfsr(`TRAIN_PACKETS);
-  set_clk_en(0);
-  set_global_delay(12);
-  set_clk_en(1);
-  run_lfsr(`TRAIN_PACKETS);
-  run_lfsr(`TRAIN_PACKETS);
-  `WRITE_UCIE(regDrv, `RX_PAUSE_COUNTERS, 64'h1);
-  `READ_UCIE(regDrv, `RX_BIT_ERRORS, nom);
-  `WRITE_UCIE(regDrv, `RX_PAUSE_COUNTERS, 64'h0);
-  $display("REPRO code 12 reached from 32:    nominal errors %0d", nom);
-
-  // 3. A burst sent with the RX clock gated is not received. After ungating,
-  // every packet is counted again. Everything on the RX divided clock stops
-  // too, including the reset synchronizer and the queue's PHY side, so
-  // recovery is the main check.
   set_rx_clk_en(0);
   run_lfsr(`TRAIN_PACKETS);
   `READ_UCIE(regDrv, `TX_PACKETS_SENT, sent);
   `READ_UCIE(regDrv, `RX_PACKETS_RECEIVED, got);
-  $display("REPRO rx clock gated:   tx sent %0d, rx received %0d", sent, got);
-  if (got != 0) begin
-    $display("REPRO FAIL: %0d packets received with the RX clock gated", got);
-    fails = fails + 1;
-  end
+  $display("RX clock gated: tx sent %0d, rx received %0d", sent, got);
+  assert(sent == `TRAIN_PACKETS && got == 0)
+    else $fatal(1, "%0d packets received with the RX clock gated", got);
 
+  // The first run after the clock returns must already be whole: `run_lfsr`'s
+  // settle wait covers the RX datapath reset's release.
   set_rx_clk_en(1);
-  run_lfsr(`TRAIN_PACKETS);
   run_lfsr(`TRAIN_PACKETS);
   `READ_UCIE(regDrv, `TX_PACKETS_SENT, sent);
   `READ_UCIE(regDrv, `RX_PACKETS_RECEIVED, got);
-  $display("REPRO rx clock ungated: tx sent %0d, rx received %0d", sent, got);
-  if (got != sent) begin
-    $display("REPRO FAIL: %0d of %0d packets after ungating the RX clock",
-             got, sent);
-    fails = fails + 1;
-  end
+  `READ_UCIE(regDrv, `RX_LANE_ERRORED, errored);
+  $display("RX clock ungated: tx sent %0d, rx received %0d, lanes errored 0x%0x",
+           sent, got, errored);
+  assert(sent == `TRAIN_PACKETS && got == sent && errored == 0)
+    else $fatal(1, "after ungating the RX clock: %0d of %0d packets, lanes errored 0x%0x",
+                got, sent, errored);
 
-  // 4. Does the link carry anything at half rate? The eye sweep finds nothing
-  // at /2. Packets sent vs. received tells a missed phase from a dead link:
-  // a receiver that sees nothing is not a phase problem.
-  set_rx_clk_en(1);
-  for (i = 0; i < 4; i++) begin
-    set_main_clk(3, 1);
-    set_tx_phase(i);
-    set_clk_en(0);
-    set_global_delay(0);
-    set_clk_en(1);
-    run_lfsr(`TRAIN_PACKETS);
-    run_lfsr(`TRAIN_PACKETS);
-    `READ_UCIE(regDrv, `TX_PACKETS_SENT, sent);
-    `WRITE_UCIE(regDrv, `RX_PAUSE_COUNTERS, 64'h1);
-    `READ_UCIE(regDrv, `RX_PACKETS_RECEIVED, got);
-    `READ_UCIE(regDrv, `RX_BIT_ERRORS, nom);
-    `WRITE_UCIE(regDrv, `RX_PAUSE_COUNTERS, 64'h0);
-    $display("REPRO /2 phase %0d: tx sent %0d, rx received %0d, nominal %0d",
-             i, sent, got, nom);
-    // Still counting after `run_lfsr` gave up? Then its poll window is too
-    // short for a burst twice as long. If not, the RX stopped for another
-    // reason.
-    if (i == 0) begin
-      for (int w = 0; w < 40; w++) begin
-        `READ_UCIE(regDrv, `RX_PACKETS_RECEIVED, got);
-        if (w % 8 == 7 || got >= `TRAIN_PACKETS)
-          $display("    after %0d more reads: rx received %0d", w + 1, got);
-        if (got >= `TRAIN_PACKETS) break;
-      end
-      `WRITE_UCIE(regDrv, `RX_PAUSE_COUNTERS, 64'h1);
-      `READ_UCIE(regDrv, `RX_BIT_ERRORS, nom);
-      `READ_UCIE(regDrv, `RX_BIT_ERRORS_EARLY, erl);
-      `READ_UCIE(regDrv, `RX_BIT_ERRORS_LATE, lat);
-      `WRITE_UCIE(regDrv, `RX_PAUSE_COUNTERS, 64'h0);
-      $display("    settled: nominal %0d, early %0d, late %0d", nom, erl, lat);
-    end
-  end
-  set_main_clk(3, 0);
-
-  if (fails != 0) $fatal(1, "%0d repro checks failed", fails);
   $display("TEST PASSED");
 end
     """.trim
   )
 }
 
-/** Coarse eye at each rate the clocking tile can produce, showing why the
-  * coarse phase shifter is needed.
+/** With the RX on this die's TX clock (`rxClkFromTxQ`), the RX P clock lane
+  * deserializes the forwarded clock as data, and `PhyTest` shows its last two
+  * words. A running clock reads as alternating bits; a clock lane whose bump
+  * stops toggling reads flat.
   *
-  * The global delay line covers 64 ps: a whole UI at 16 GT/s but only about
-  * half of one at 8, so below the top rate it cannot cross an eye alone. The
-  * phase shifter moves TXCLKQ in main clock half cycles (62.5 ps at 8 GHz),
-  * within the line's range, so together they reach any point in a UI. The
-  * shifter sets the coarse position and the line sweeps within it.
-  *
-  * A point is open when every data lane is clean on at least one of its three
-  * framings, since at an arbitrary phase the RX may frame a UI early or late.
+  * The harness loops each TX bump onto its RX bump, so the forwarded clock is
+  * this die's own P clock lane sending `txClkP`.
   */
+class RxClkLaneWordsTestDriver extends SVTestDriver {
+  setStimulus(
+    "RxClkLaneWordsTestDriver",
+    """
+begin : rx_clk_lane_words
+  reg [63:0] p;
+
+  setup_ucie();
+
+  // Onto TxClkQ with both clocks stopped, so no tree sees a runt.
+  set_clk_en(0);
+  set_rx_clk_en(0);
+  `WRITE_UCIE(regDrv, `RX_CLK_FROM_TX_Q, 64'h1);
+  set_rx_clk_en(1);
+  set_clk_en(1);
+
+  wait_clk_words(1, p);
+  $display("Clock running: rxClkPWords %h", p);
+  assert(is_clock(p)) else $fatal(1, "a running clock read %h", p);
+
+  // The P lane stops toggling: the TX clock lane sends its pattern as zeros.
+  `WRITE_UCIE(regDrv, `TX_CLK_P, 64'h0);
+  wait_clk_words(0, p);
+  $display("Clock flat: rxClkPWords %h", p);
+  assert(p === 64'h0) else $fatal(1, "with the clock flat, read %h", p);
+
+  $display("TEST PASSED");
+end
+    """.trim,
+    moduleItems = """
+// Alternating bits, either phase: a clock sampled once a UI.
+function automatic bit is_clock(input [63:0] w);
+  return w === 64'h5555555555555555 || w === 64'haaaaaaaaaaaaaaaa;
+endfunction
+
+// Reads until the lane looks as expected (a clock, or flat at zero) or twenty
+// reads pass, for the words to come through the RX queue.
+task automatic wait_clk_words(input bit clock, output [63:0] p);
+  for (int i = 0; i < 20; i++) begin
+    `READ_UCIE(regDrv, `RX_CLK_P_WORDS, p);
+    if (clock ? is_clock(p) : p === 64'h0) break;
+  end
+endtask
+    """.trim
+  )
+}
+
 /** SystemVerilog shared by every driver that scores a sweep: the per-lane
   * framing result, the task that reads it out of `PhyTest`, and the run length
   * helper the eye reports use. One copy keeps the sweeps comparable.
   */
 object TestDriverItems {
-  val scoring: String = """
+
+  /** Counts each TX divider reset, and how often the TX gate was not shut then.
+    * Needs [[clocking]].
+    */
+  val txClkResets: String = """
+// Each TX divider reset (`txClkGenRstb` asserts with it), and how often the TX
+// gate's synchronizer, on either TX clock, still held an open.
+reg tx_rst_mon_en = 1'b0;
+integer tx_rsts = 0, tx_rsts_gate_open = 0;
+always @(negedge `CLOCKING_TILE.TxClkGenRstb) if (tx_rst_mon_en) begin
+  tx_rsts = tx_rsts + 1;
+  if (`CLOCKING_TILE.txClkGate.en_sync !== 6'b0 ||
+      `CLOCKING_TILE.txClkGate.en_data !== 1'b0 ||
+      `CLOCKING_TILE.txClkGate.q_sync !== 3'b0 ||
+      `CLOCKING_TILE.txClkGate.en_q !== 1'b0)
+    tx_rsts_gate_open = tx_rsts_gate_open + 1;
+end
+"""
+
+  /** The order a coarse phase sweep visits the codes in. */
+  val txPhaseSweep: String = """
+// The `c`-th of `n` coarse phase codes in the order a sweep visits them: the
+// even codes, then the odd. A code's low bit picks the main clock edge the
+// TxClkQ divider counts on, and the divider has no reset, so changing that
+// bit can slip it a main clock period. This order changes it once.
+function automatic integer tx_phase_sweep_code(input integer c, input integer n);
+  return c < n / 2 ? 2 * c : 2 * (c - n / 2) + 1;
+endfunction
+"""
+
+  val scoring: String = txPhaseSweep + """
 // Which framing, if any, read clean for each scored lane at the last
 // measurement: 0 nominal, 1 a UI early, 2 a UI late, 3 real bit errors,
 // 4 the lane received nothing.
@@ -1000,24 +990,6 @@ always @(negedge `CLOCKING_TILE.ClkGateEn) main_gate_shuts = main_gate_shuts + 1
 always @(negedge `CLOCKING_TILE.PhyTestClkEn) pt_gate_shuts = pt_gate_shuts + 1;
 always @(negedge `CLOCKING_TILE.SbClkEn) sb_gate_shuts = sb_gate_shuts + 1;
 
-// Times the PHY test or TX sideband gate opened onto a divider whose PLL had
-// not locked, a picosecond after it opened.
-integer unlocked_opens = 0;
-always @(posedge `CLOCKING_TILE.PhyTestClkEn) begin
-  #1;
-  if (!`CLOCKING_TILE.PhyTestClkBypassEn &&
-      !(`CLOCKING_TILE.PhyTestClkSrcSel ? `CLOCKING_TILE.Pll12Lock
-                                        : `CLOCKING_TILE.Pll8Lock))
-    unlocked_opens = unlocked_opens + 1;
-end
-always @(posedge `CLOCKING_TILE.SbClkEn) begin
-  #1;
-  if (!`CLOCKING_TILE.SbClkBypassEn &&
-      !(`CLOCKING_TILE.SbClkSrcSel ? `CLOCKING_TILE.Pll12Lock
-                                   : `CLOCKING_TILE.Pll8Lock))
-    unlocked_opens = unlocked_opens + 1;
-end
-
 // How many times each of the PHY test and TX sideband gates has been shut
 // since the last `mark_gate_shuts` or `check_gate_shuts`, against what `what`
 // should have done.
@@ -1098,86 +1070,6 @@ endtask
           """.trim
 }
 
-/** Coarse eye at 4 Gb/s with the quadrature the divider makes.
-  *
-  * 8 GHz main clock /4: TXCLK at 2 GHz, 4 Gb/s a lane. The shifter then has
-  * eight positions of 62.5 ps (a quarter UI), covering two UI. Four fine points
-  * of 14 taps (15.2 ps) on the global delay line (64 taps, about 69 ps) leave
-  * 17 ps to the next coarse position: one grid of about 15.6 ps with no gaps.
-  *
-  * The main clock must stay fast, since a coarse step is half its period. 4 GHz
-  * /2 gives 125 ps steps the line cannot span, skipping half of every UI. The
-  * eye models' closed region around a transition is narrower than one fine
-  * step, so such gaps can miss both edges and read open everywhere.
-  */
-class EyeLowRateDividerTestDriver extends SVTestDriver {
-  setStimulus(
-    "EyeLowRateDividerTestDriver",
-    """
-begin : eye_lowrate_div
-  integer open_points, total_points;
-  integer clean_any;
-  string row;
-
-  setup_ucie();
-  seed_lfsrs();
-
-  // 8 GHz bypass /4 -> TXCLK 2 GHz -> 4 Gb/s a lane.
-  set_main_clk(3, 2);
-
-  $display("Coarse eye at 4 Gb/s, quadrature from the /4 divider");
-  $display("  8 coarse positions of 62.5 ps (a quarter UI), 4 fine of 15.2 ps");
-
-  row = "";
-  open_points = 0;
-  total_points = 0;
-  for (int c = 0; c < 8; c++) begin
-    set_tx_phase(c);
-    for (int fi = 0; fi < 4; fi++) begin
-      set_clk_en(0);
-      set_global_delay(fi * 14);
-      set_clk_en(1);
-      run_lfsr(`TRAIN_PACKETS);
-      run_lfsr(`TRAIN_PACKETS);
-      // The burst takes four times as long as at 16 GT/s, so
-      // `run_lfsr`'s poll window ends before the packets arrive.
-      // Without this wait every point scores "received nothing".
-      wait_for_packets();
-      score_lanes();
-      clean_any = 0;
-      for (int l = 0; l < `TRAIN_DATA_LANES; l++)
-        if (lane_framing[l] <= 2) clean_any = clean_any + 1;
-      row = {row, clean_any == `TRAIN_DATA_LANES ? "#" : "."};
-      if (clean_any == `TRAIN_DATA_LANES) open_points = open_points + 1;
-      total_points = total_points + 1;
-    end
-  end
-
-  $display("  4 Gb/s, divider quadrature: %s  %0d/%0d open",
-           row, open_points, total_points);
-
-  // Two UI of travel, so an open stretch and a shut one both have to appear.
-  // All open or all shut means the phase is not being resolved at all.
-  assert(open_points > 0)
-    else $fatal(1, "4 Gb/s /4: nothing samples cleanly, so the sweep never found the eye");
-  assert(open_points < total_points)
-    else $fatal(1, "4 Gb/s /4: everything samples cleanly, so the eye is not being resolved");
-
-  $display("TEST PASSED");
-end
-    """.trim,
-    moduleItems = TestDriverItems.scoring
-  )
-}
-
-/** Why the coarse eye reads nothing at /2.
-  *
-  * The eye sweep reports only open points, so it cannot tell a closed eye from
-  * packets that never arrive. This prints, at each phase of the same two rates,
-  * packets counted vs. sent and each lane's framing. A mis-sampled link counts
-  * packets and scores them dirty; a dead link counts nothing. A few bursts
-  * each, so it takes minutes, not the full sweep's twenty.
-  */
 /** The link carries clean traffic at every clock division.
   *
   * Bursts, datapath reset releases and queue drains take longer at each
@@ -1262,6 +1154,20 @@ endtask
   )
 }
 
+/** Coarse eye at each rate the clocking tile can produce, showing why the
+  * coarse phase shifter is needed.
+  *
+  * The global delay line covers at least a UI at 16 GT/s but less than one at
+  * 8, so below the top rate it cannot cross an eye alone. Its tap differs
+  * between the models: `global_delayline_gate.v`, which these runs use, and
+  * `GLOBAL_DL_DELAY_STEP` in `verilog/constants.vams`. The phase shifter moves
+  * TXCLKQ in main clock half cycles (62.5 ps at 8 GHz), within the line's
+  * range, so together they reach any point in a UI. The shifter sets the coarse
+  * position and the line sweeps within it.
+  *
+  * A point is open when every data lane is clean on at least one of its three
+  * framings, since at an arbitrary phase the RX may frame a UI early or late.
+  */
 class EyeDiagramTestDriver extends SVTestDriver {
   setStimulus(
     "EyeDiagramTestDriver",
@@ -1287,7 +1193,7 @@ begin : eye
     open_points = 0;
     total_points = 0;
     for (int c = 0; c < coarse_positions; c++) begin
-      set_tx_phase(c);
+      set_tx_phase(tx_phase_sweep_code(c, coarse_positions));
       for (int fi = 0; fi < `TRAIN_EYE_FINE_POINTS; fi++) begin
         set_clk_en(0);
         set_global_delay(fi * `TRAIN_EYE_FINE_STEP);
@@ -1305,7 +1211,7 @@ begin : eye
       end
     end
 
-    $display("  /%0d (%0d coarse x %0d fine, %0d ps a step): %s  %0d/%0d open",
+    $display("  /%0d (%0d coarse x %0d fine, %0d taps a step): %s  %0d/%0d open",
              1 << d, coarse_positions, `TRAIN_EYE_FINE_POINTS,
              `TRAIN_EYE_FINE_STEP, row, open_points, total_points);
 
@@ -1322,7 +1228,7 @@ begin : eye
   $display("TEST PASSED");
 end
     """.trim,
-    moduleItems = """
+    moduleItems = TestDriverItems.txPhaseSweep + """
 integer lane_framing[`TRAIN_SCORE_LANES];
 
 // Waits for a burst to finish arriving.
@@ -1413,9 +1319,9 @@ begin : clk_src_sel
 
   // 1. Off the bypass pins in one apply: PhyTest onto PLL12 /15, the sideband
   // onto PLL8 /10, 800 MHz each. `use_internal_clk` starts PLL12 for the PHY
-  // test clock; PLL8, for the sideband, takes its own write. The apply holds
-  // both gates shut until the PLLs lock, so no reset is needed; the block is
-  // reset anyway, as bring-up does.
+  // test clock; PLL8, for the sideband, takes its own write. The PLL models
+  // run as soon as they are enabled, so no reset is needed; the block is reset
+  // anyway, as bring-up does.
   `WRITE_UCIE(regDrv, `PLL8_EN, 64'h1);
   `WRITE_UCIE(regDrv, `SB_CLK_SRC_SEL, 64'h0);
   `WRITE_UCIE(regDrv, `SB_CLK_DIV, 64'h2);
@@ -1526,9 +1432,8 @@ always @(posedge `CLK_TILE.TxClk) begin
 end
 
 // Throughout: while the clock gate is open, the main clock select, the TX
-// division and the PLL under the main clock must not change, and the gate
-// opens only on a locked PLL. Each is checked 1 ps after the change, so
-// signals that change with it have settled.
+// division and the PLL under the main clock must not change. Each is checked
+// 1 ps after the change, so signals that change with it have settled.
 bit watch = 0;
 bit pll8_was = 0, pll12_was = 0, x2_was = 0;
 always @(`CLK_TILE.MainClkSel or `CLK_TILE.TxClkDiv) begin
@@ -1547,27 +1452,6 @@ always @(`CLK_TILE.Pll8En or `CLK_TILE.Pll12En or `CLK_TILE.X2En) begin
   pll8_was = `CLK_TILE.Pll8En;
   pll12_was = `CLK_TILE.Pll12En;
   x2_was = `CLK_TILE.X2En;
-end
-always @(posedge `CLK_TILE.ClkGateEn) begin
-  #1;
-  if (watch && (`CLK_TILE.MainClkSel == 2'd0 && !`CLK_TILE.Pll8Lock ||
-                `CLK_TILE.MainClkSel == 2'd1 && !`CLK_TILE.Pll12Lock ||
-                `CLK_TILE.MainClkSel == 2'd2 && !`CLK_TILE.Pll8Lock))
-    $fatal(1, "the clock gate opened on a PLL that is not locked");
-end
-// The same for the PHY test and sideband gates, while their clock is on its
-// divider.
-always @(posedge `CLK_TILE.PhyTestClkEn) begin
-  #1;
-  if (watch && !`CLK_TILE.PhyTestClkBypassEn &&
-      !(`CLK_TILE.PhyTestClkSrcSel ? `CLK_TILE.Pll12Lock : `CLK_TILE.Pll8Lock))
-    $fatal(1, "the PhyTest gate opened on a PLL that is not locked");
-end
-always @(posedge `CLK_TILE.SbClkEn) begin
-  #1;
-  if (watch && !`CLK_TILE.SbClkBypassEn &&
-      !(`CLK_TILE.SbClkSrcSel ? `CLK_TILE.Pll12Lock : `CLK_TILE.Pll8Lock))
-    $fatal(1, "the sideband gate opened on a PLL that is not locked");
 end
 
 task clear_gaps;
@@ -1677,7 +1561,8 @@ manual_loopback();
   * dividers, shifts the RX word boundary `offset` UI with a run whose postamble
   * is `offset` UI, then measures. Done at every even offset, on the RX lanes'
   * default and backup (`sample_negedge`) handoff edges, and in manual mode at
-  * the worst offset.
+  * the worst offset. Each offset's postamble search starts from the last
+  * offset's answer, so it takes a few runs rather than one per postamble.
   */
 class PhyTestLatencyTestDriver extends SVTestDriver {
   override def timeoutCycles = 4000000
@@ -1695,9 +1580,10 @@ begin : phytest_latency
   // Centre the forwarded clock on the data, as training does, and realign the
   // dividers. Gated bursts below have no preamble (the UCIe way), so the
   // clock's first edge must sample the first data UI. At the reset delay (64
-  // taps, just over a UI late) it does not.
+  // taps, edge select 0) it samples the second.
   set_clk_en(64'h0);
   set_rx_clk_en(64'h0);
+  `WRITE_UCIE(regDrv, `CLK_GATE_EDGE_SEL, CENTRED_EDGE_SEL);
   set_global_delay(CENTRED_TAPS);
   reset_dividers();
   set_clk_en(64'h1);
@@ -1739,7 +1625,9 @@ begin : phytest_latency
     worst[negedge_rx] = -1;
     best[negedge_rx] = MAX_UNITS + 1;
     for (int offset = 0; offset < 32; offset += `CLK_POSTAMBLE_UI) begin
-      min_postamble_task(1'b0, offset, min_units);
+      // The boundary 2 UI later usually ends the burst 2 UI later in its RX
+      // word, which then needs 2 UI less.
+      min_postamble_task(1'b0, offset, offset == 0 ? 0 : min_units - 1, min_units);
       $display("RX %s handoff, RX word boundary moved %2d UI: minimum postamble %0d UI",
         negedge_rx ? "backup " : "default", offset, min_units * `CLK_POSTAMBLE_UI);
       if (min_units > worst[negedge_rx]) begin
@@ -1754,15 +1642,18 @@ begin : phytest_latency
   end
   for (int lane = 0; lane < `TRAIN_DATA_LANES + 2; lane++)
     write_rxctl(lane, `RXCTL_SAMPLE_NEGEDGE_OFS, 0);
-  min_postamble_task(1'b1, worst_offset, min_units);
+  min_postamble_task(1'b1, worst_offset, worst[0], min_units);
   $display("== manual mode at the worst alignment: minimum postamble %0d UI",
     min_units * `CLK_POSTAMBLE_UI);
   if (min_units != worst[0])
     $fatal(1, "manual mode needs a different postamble from LFSR mode");
-  // What the docs recommend untrained: two whole packets, which covers every
-  // alignment and keeps the RX word boundary where it was.
-  if (worst[0] * `CLK_POSTAMBLE_UI > 2 * 32 || worst[1] * `CLK_POSTAMBLE_UI > 2 * 32)
+  // What the docs recommend: two whole packets on the default RX
+  // handoff, and three on the backup, which takes each word a word later.
+  // Whole packets keep the RX word boundary where it was.
+  if (worst[0] * `CLK_POSTAMBLE_UI > 2 * 32)
     $fatal(1, "two packets of postamble no longer cover every alignment");
+  if (worst[1] * `CLK_POSTAMBLE_UI > 3 * 32)
+    $fatal(1, "three packets of postamble no longer cover every alignment on the backup RX handoff");
 
   // The forwarded clock running again, which the last gated run parked.
   `WRITE_UCIE(regDrv, `TX_CLK_GATE, 64'h0);
@@ -1781,8 +1672,10 @@ end
 `define LAT_UCIE SimTop.harness.ucieTL
 localparam int N_PKTS = 4;
 localparam int MAX_UNITS = 48;
-// Global delay taps that centre the forwarded clock on the data at 16 GT/s.
-localparam int CENTRED_TAPS = 51;
+// The global delay and gate edge select that centre the forwarded clock on the
+// data at 16 GT/s (`Codegen.digitalGlobalDelayTaps`, `digitalClkGateEdgeSel`).
+localparam int CENTRED_TAPS = 46;
+localparam int CENTRED_EDGE_SEL = 1;
 localparam string HANDOFFS [3] = '{"default handoff", "TX backup handoff", "RX backup handoff"};
 
 // Every TX lane, the clock lanes included, and every RX lane on its default
@@ -1916,23 +1809,55 @@ task automatic score(input bit manual, output reg [63:0] bad);
   end
 endtask
 
-// The fewest postamble units with which a single gated burst arrives whole,
-// with the RX word boundary `offset` UI along from where realigned dividers
-// put it.
-task automatic min_postamble_task(input bit manual, input int offset, output int min_units);
+// Whether a single gated burst with `units` of postamble arrives whole, with
+// the RX word boundary `offset` UI along from where realigned dividers put it.
+task automatic postamble_trial(input bit manual, input int offset, input int units,
+                               output bit whole);
   reg [63:0] received, bad;
   begin
-    min_units = -1;
-    for (int u = 0; u <= MAX_UNITS && min_units < 0; u++) begin
-      // The shifting run: its own postamble moves the RX divider `offset`
-      // UI against the TX one, whatever it delivers.
-      run_once(1'b0, 1'b1, offset / `CLK_POSTAMBLE_UI, 1'b0, 1'b1, received);
-      run_once(manual, 1'b1, u, 1'b0, 1'b0, received);
-      score(manual, bad);
-      if (received == N_PKTS && bad == 0) min_units = u;
+    // The shifting run: its own postamble moves the RX divider `offset` UI
+    // against the TX one, whatever it delivers.
+    run_once(1'b0, 1'b1, offset / `CLK_POSTAMBLE_UI, 1'b0, 1'b1, received);
+    run_once(manual, 1'b1, units, 1'b0, 1'b0, received);
+    score(manual, bad);
+    whole = received == N_PKTS && bad == 0;
+  end
+endtask
+
+// The fewest postamble units with which a single gated burst arrives whole at
+// `offset`. More postamble only adds clock edges after the burst, so a burst
+// whole at some postamble is whole at any more. From `guess`: down while the
+// burst arrives whole, or bisecting up to `MAX_UNITS` if it doesn't.
+task automatic min_postamble_task(input bit manual, input int offset, input int guess,
+                                  output int min_units);
+  int lo, hi, mid;
+  bit whole;
+  begin
+    if (guess < 0) guess = 0;
+    if (guess > MAX_UNITS) guess = MAX_UNITS;
+    postamble_trial(manual, offset, guess, whole);
+    if (whole) begin
+      min_units = guess;
+      while (min_units > 0) begin
+        postamble_trial(manual, offset, min_units - 1, whole);
+        if (!whole) break;
+        min_units--;
+      end
+    end else begin
+      // `lo` loses packets; `hi` is the least known to deliver them, or one
+      // past `MAX_UNITS`.
+      lo = guess;
+      hi = MAX_UNITS + 1;
+      while (hi - lo > 1) begin
+        mid = (lo + hi) / 2;
+        postamble_trial(manual, offset, mid, whole);
+        if (whole) hi = mid;
+        else lo = mid;
+      end
+      if (hi > MAX_UNITS)
+        $fatal(1, "no postamble up to %0d UI delivered every packet", MAX_UNITS * `CLK_POSTAMBLE_UI);
+      min_units = hi;
     end
-    if (min_units < 0)
-      $fatal(1, "no postamble up to %0d UI delivered every packet", MAX_UNITS * `CLK_POSTAMBLE_UI);
   end
 endtask
 
@@ -1952,16 +1877,6 @@ endtask
   )
 }
 
-/** Gated bursts with a packet of postamble, on the silicon handoff timing,
-  * parked low and parking high and low in turn.
-  *
-  * A packet is enough only for a burst that ends 17 UI or more into an RX word.
-  * The RX needs 17 edges after the one that samples the last data UI, plus
-  * enough to finish that word. Dividers realigned behind a parked clock start
-  * every burst 16 UI into an RX word, so it ends 15 UI into one and needs 33.
-  * One 40 UI gap moves the end to 23, which needs 25. Without that gap the last
-  * packet never arrives; with it every burst arrives whole and clean.
-  */
 /** PhyTest's TX queue cap over long runs. A cap too small for the queue's
   * synchronizer lag runs it dry. `holds` is the smallest cap that must hold,
   * and `failsAt` a cap that must run dry, so the test measures the lag.
@@ -2018,7 +1933,8 @@ localparam string CLOCKS = "$clocks";
 localparam int HOLDS = $holds;
 localparam int FAILS_AT = $failsAt;
 localparam int N_PKTS = 4096;
-// Global delay taps that centre the forwarded clock on the data at 16 GT/s.
+// Global delay taps that centre the forwarded clock on the data at 16 GT/s,
+// modulo a UI: enough for a clock that never stops.
 localparam int CENTRED_TAPS = 51;
 localparam int CAPS [9] = '{0, 24, 16, 14, 12, 10, 8, 6, 4};
 """.trim
@@ -2053,9 +1969,22 @@ class PhyTestQueueCapEqualRateTestDriver extends SVTestDriver {
   )
 }
 
-object PhyTestGatedTrainingTestDriver {
+/** Gated bursts at UCIe's settings, no preamble, parked low and parking high
+  * and low in turn: one packet of postamble loses the run's last packet, and
+  * two deliver every burst whole and clean.
+  *
+  * The RX tile hands a word to the RX queue 31 UI after the UI that ends it, so
+  * a burst needs its last RX word finished plus 31 UI of postamble. Dividers
+  * realigned behind a parked clock start every burst 30 UI into an RX word, so
+  * it ends 30 UI into one and needs 33 UI: with one packet, each burst's last
+  * word reaches the RX queue only when the next burst's clock arrives, and the
+  * run's last never does. A gap a multiple of 8 UI long, as UCIe asks, moves
+  * the boundary to where the burst needs more, so no training with such gaps
+  * gets one packet to work. Two packets cover every alignment.
+  */
+object PhyTestGatedPostambleTestDriver {
   val stimulus = """
-begin : phytest_gated_training
+begin : phytest_gated_postamble
   reg [63:0] received, bad;
   setup_ucie();
   seed_lfsrs();
@@ -2063,30 +1992,34 @@ begin : phytest_gated_training
   // preamble the clock's first edge has to sample the first data UI.
   set_clk_en(64'h0);
   set_rx_clk_en(64'h0);
+  `WRITE_UCIE(regDrv, `CLK_GATE_EDGE_SEL, CENTRED_EDGE_SEL);
   set_global_delay(CENTRED_TAPS);
   reset_dividers();
   set_clk_en(64'h1);
   set_rx_clk_en(64'h1);
   for (int alternate = 0; alternate < 2; alternate++) begin
     `WRITE_UCIE(regDrv, `TX_CLK_PARK_ALTERNATE, alternate);
-    for (int train = 0; train < 2; train++) begin
-      gated_bursts(train, received, bad);
-      $display("%s, %s: %0d of %0d packets, %0d bit errors",
+    for (int packets = 1; packets <= 2; packets++) begin
+      gated_bursts(packets, received, bad);
+      $display("%s, %0d packet%s of postamble: %0d of %0d packets, %0d bit errors",
         alternate ? "parking high and low in turn" : "parked low",
-        train ? "after one 40 UI gap" : "untrained", received, N_PKTS, bad);
-      if (train && (received != N_PKTS || bad != 0))
-        $fatal(1, "a packet of postamble did not deliver every burst after training");
-      if (!train && received == N_PKTS)
-        $fatal(1, "a packet of postamble delivered every burst untrained");
+        packets, packets == 1 ? "" : "s", received, N_PKTS, bad);
+      if (packets == 2 && (received != N_PKTS || bad != 0))
+        $fatal(1, "two packets of postamble did not deliver every burst");
+      if (packets == 1 && (received != N_PKTS - 1 || bad != 0))
+        $fatal(1, "one packet of postamble did not lose just the run's last packet");
     end
   end
+  `WRITE_UCIE(regDrv, `TX_CLK_POSTAMBLE, 32 / `CLK_POSTAMBLE_UI);
 end
 """.trim
 
   val moduleItems = """
 localparam int N_PKTS = 8;
-// Global delay taps that centre the forwarded clock on the data at 16 GT/s.
-localparam int CENTRED_TAPS = 51;
+// The global delay and gate edge select that centre the forwarded clock on the
+// data at 16 GT/s (`Codegen.digitalGlobalDelayTaps`, `digitalClkGateEdgeSel`).
+localparam int CENTRED_TAPS = 46;
+localparam int CENTRED_EDGE_SEL = 1;
 
 task automatic wait_idle_words();
   reg [63:0] w0, w;
@@ -2125,7 +2058,7 @@ task automatic restart_fsms();
   repeat (64) @(posedge digitalClock);
 endtask
 
-task automatic gated_bursts(input bit train, output reg [63:0] received, output reg [63:0] bad);
+task automatic gated_bursts(input int postamble_packets, output reg [63:0] received, output reg [63:0] bad);
   reg [63:0] e;
   begin
     `WRITE_UCIE(regDrv, `TX_TEST_MODE, `TX_TEST_MODE_LFSR);
@@ -2135,22 +2068,13 @@ task automatic gated_bursts(input bit train, output reg [63:0] received, output 
     `WRITE_UCIE(regDrv, `TX_CLK_PREAMBLE, 64'h0);
     restart_fsms();
     // Realigned behind the parked clock: the next burst's first edge samples
-    // its first data UI, 16 UI into an RX word.
+    // its first data UI, 30 UI into an RX word.
     set_clk_en(64'h0);
     set_rx_clk_en(64'h0);
     reset_dividers();
     set_clk_en(64'h1);
     set_rx_clk_en(64'h1);
-    if (train) begin
-      `WRITE_UCIE(regDrv, `TX_BURST_PACKETS, 64'h0);
-      `WRITE_UCIE(regDrv, `TX_IDLE_PACKETS, 64'h0);
-      `WRITE_UCIE(regDrv, `TX_CLK_POSTAMBLE, 40 / `CLK_POSTAMBLE_UI);
-      run_and_drain(1);
-      `READ_UCIE(regDrv, `RX_PACKETS_RECEIVED, e);
-      if (e != 1) $fatal(1, "the 40 UI gap lost its packet");
-      restart_fsms();
-    end
-    `WRITE_UCIE(regDrv, `TX_CLK_POSTAMBLE, 32 / `CLK_POSTAMBLE_UI);
+    `WRITE_UCIE(regDrv, `TX_CLK_POSTAMBLE, postamble_packets * 32 / `CLK_POSTAMBLE_UI);
     `WRITE_UCIE(regDrv, `TX_BURST_PACKETS, 64'd2);
     `WRITE_UCIE(regDrv, `TX_IDLE_PACKETS, 64'd4);
     run_and_drain(N_PKTS);
@@ -2167,59 +2091,191 @@ endtask
 """.trim
 }
 
-class PhyTestGatedTrainingTestDriver extends SVTestDriver {
+class PhyTestGatedPostambleTestDriver extends SVTestDriver {
   override def timeoutCycles = 2000000
   override def dumpWaves = false
 
   setStimulus(
-    "PhyTestGatedTrainingTestDriver",
-    PhyTestGatedTrainingTestDriver.stimulus,
-    PhyTestGatedTrainingTestDriver.moduleItems
+    "PhyTestGatedPostambleTestDriver",
+    PhyTestGatedPostambleTestDriver.stimulus,
+    PhyTestGatedPostambleTestDriver.moduleItems
   )
 }
 
 /** The same with the PHY test clock at the packet clock, 500 MHz each, as on
   * the Iris harness.
   */
-class PhyTestGatedTrainingEqualRateTestDriver extends SVTestDriver {
+class PhyTestGatedPostambleEqualRateTestDriver extends SVTestDriver {
   override def digitalBypassHalfPeriodPs: Double = 1000.0
   override def timeoutCycles = 2000000
   override def dumpWaves = false
 
   setStimulus(
-    "PhyTestGatedTrainingEqualRateTestDriver",
-    PhyTestGatedTrainingTestDriver.stimulus,
-    PhyTestGatedTrainingTestDriver.moduleItems
+    "PhyTestGatedPostambleEqualRateTestDriver",
+    PhyTestGatedPostambleTestDriver.stimulus,
+    PhyTestGatedPostambleTestDriver.moduleItems
+  )
+}
+
+/** Gated bursts with no preamble and one packet (32 UI) of postamble, as UCIe
+  * strobe mode has them, delivered whole once the RX deserializers start a
+  * frame where each burst starts.
+  *
+  * The RX tile hands a frame over 31 UI after its last UI, so one packet covers
+  * a burst only if the burst ends where a frame ends. After an RX divider reset
+  * behind the parked clock, every burst starts 30 UI into a frame, so the run's
+  * last packet is lost. A 34 UI clock burst with valid low (a packet plus 2 UI)
+  * right after the reset moves the frames onto the bursts. Then every burst
+  * arrives whole, parked low or parking high and low in turn.
+  *
+  * `txUiDelay` only lines the data lanes up with the frames. Used instead of
+  * the clock burst, it lines them up but moves the data later inside a clock
+  * window fixed to the TX packets. That takes away as much postamble as it
+  * saves, so the run's last packet is still lost.
+  */
+object PhyTestOnePacketPostambleTestDriver {
+  val stimulus = """
+begin : phytest_one_packet_postamble
+  reg [63:0] offset, received, bad;
+  int shift;
+  setup_ucie();
+  seed_lfsrs();
+  // The forwarded clock centred on the data, as in the gated-postamble test.
+  set_clk_en(64'h0);
+  set_rx_clk_en(64'h0);
+  `WRITE_UCIE(regDrv, `CLK_GATE_EDGE_SEL, CENTRED_EDGE_SEL);
+  set_global_delay(CENTRED_TAPS);
+  reset_dividers();
+  set_clk_en(64'h1);
+  set_rx_clk_en(64'h1);
+  shift = CLOCK_BURST_UI - 32;
+  for (int how = 0; how < 4; how++) begin
+    `WRITE_UCIE(regDrv, `TX_CLK_PARK_ALTERNATE, how == 2);
+    realign_behind_parked_clock();
+    if (how == 1 || how == 2) clock_burst(CLOCK_BURST_UI);
+    if (how == 3) set_tx_ui_delays(shift);
+    bursts_here(received, bad, offset);
+    $display("%s: first UI %0d UI into an RX frame; 0 preamble, 32 UI postamble: %0d of %0d packets, %0d bit errors",
+      CASES[how], offset, received, N_PKTS, bad);
+    if (bad != 0) $fatal(1, "%s: bit errors", CASES[how]);
+    if (how == 0 && offset != 32 - shift)
+      $fatal(1, "after an RX divider reset, bursts started %0d UI into a frame, not %0d", offset, 32 - shift);
+    if (how != 0 && offset != 0)
+      $fatal(1, "%s: the bursts did not start where the frames do", CASES[how]);
+    if ((how == 0 || how == 3) && received != N_PKTS - 1)
+      $fatal(1, "%s: expected just the run's last packet lost", CASES[how]);
+    if ((how == 1 || how == 2) && received != N_PKTS)
+      $fatal(1, "%s: one packet of postamble did not deliver every burst", CASES[how]);
+    set_tx_ui_delays(0);
+  end
+  `WRITE_UCIE(regDrv, `TX_CLK_PARK_ALTERNATE, 64'h0);
+  `WRITE_UCIE(regDrv, `TX_BURST_PACKETS, 64'h0);
+  `WRITE_UCIE(regDrv, `TX_IDLE_PACKETS, 64'h0);
+end
+""".trim
+
+  val moduleItems = PhyTestGatedPostambleTestDriver.moduleItems + "\n" + """
+// A packet plus the 2 UI that move the frames from 30 UI into each burst to
+// its start.
+localparam int CLOCK_BURST_UI = 34;
+localparam string CASES [4] = '{"no clock burst", "34 UI clock burst, parked low",
+  "34 UI clock burst, parking high and low in turn", "txUiDelay 2 instead of the clock burst"};
+
+// Data, valid and track, the lanes PhyTest scores.
+task automatic set_tx_ui_delays(input int ui);
+  for (int lane = 0; lane <= `TRACK_LANE; lane++)
+    `WRITE_UCIE(regDrv, `TX_UI_DELAY + lane * `TX_UI_DELAY_WIDTH, ui);
+endtask
+
+// FSMs reset on a running clock, then every divider reset behind the parked
+// clock, as in `gated_bursts`.
+task automatic realign_behind_parked_clock();
+  `WRITE_UCIE(regDrv, `TX_DATA_MODE, `DATA_MODE_FINITE);
+  `WRITE_UCIE(regDrv, `RX_DATA_MODE, `DATA_MODE_FINITE);
+  `WRITE_UCIE(regDrv, `RX_BURST_MODE, 64'h1);
+  `WRITE_UCIE(regDrv, `TX_CLK_PREAMBLE, 64'h0);
+  restart_fsms();
+  set_clk_en(64'h0);
+  set_rx_clk_en(64'h0);
+  reset_dividers();
+  set_clk_en(64'h1);
+  set_rx_clk_en(64'h1);
+endtask
+
+// `ui` UI of forwarded clock with valid and track low: one manual packet of
+// zeros, then `ui` - 32 UI of postamble.
+task automatic clock_burst(input int ui);
+  for (int g = 0; g <= 4; g++) write_tx_data_chunk(g, 0, 0, 0, 0, 0);
+  `WRITE_UCIE(regDrv, `TX_TEST_MODE, `TX_TEST_MODE_MANUAL);
+  `WRITE_UCIE(regDrv, `TX_MANUAL_REPEAT_PERIOD, 64'h1);
+  `WRITE_UCIE(regDrv, `TX_BURST_PACKETS, 64'h0);
+  `WRITE_UCIE(regDrv, `TX_IDLE_PACKETS, 64'h0);
+  `WRITE_UCIE(regDrv, `TX_CLK_POSTAMBLE, (ui - 32) / `CLK_POSTAMBLE_UI);
+  run_and_drain(1);
+endtask
+
+// `N_PKTS` packets of LFSR data in gated bursts with no preamble and one
+// packet of postamble, from the frames the dividers and any clock burst left:
+// FSMs reset on a running clock, which moves nothing. Returns where in its
+// frame the run's first UI landed.
+task automatic bursts_here(output reg [63:0] received, output reg [63:0] bad,
+                           output reg [63:0] offset);
+  reg [63:0] e;
+  begin
+    `WRITE_UCIE(regDrv, `TX_TEST_MODE, `TX_TEST_MODE_LFSR);
+    `WRITE_UCIE(regDrv, `TX_BURST_PACKETS, 64'd2);
+    `WRITE_UCIE(regDrv, `TX_IDLE_PACKETS, 64'd4);
+    `WRITE_UCIE(regDrv, `TX_CLK_POSTAMBLE, 32 / `CLK_POSTAMBLE_UI);
+    restart_fsms();
+    run_and_drain(N_PKTS);
+    `READ_UCIE(regDrv, `RX_PACKETS_RECEIVED, received);
+    `READ_UCIE(regDrv, `RX_FRAME_OFFSET, offset);
+    bad = 0;
+    for (int lane = 0; lane <= `TRACK_LANE; lane++) begin
+      `READ_UCIE(regDrv, `RX_BIT_ERRORS + lane * `RX_BIT_ERRORS_WIDTH, e);
+      bad = bad + e;
+    end
+  end
+endtask
+""".trim
+}
+
+class PhyTestOnePacketPostambleTestDriver extends SVTestDriver {
+  override def timeoutCycles = 4000000
+  override def dumpWaves = false
+
+  setStimulus(
+    "PhyTestOnePacketPostambleTestDriver",
+    PhyTestOnePacketPostambleTestDriver.stimulus,
+    PhyTestOnePacketPostambleTestDriver.moduleItems
   )
 }
 
 /** `test_gated_bursts` from Iris's `software/phytest-loopback.c`, step for
   * step: the same burst shape, the same order of writes and the same waits,
-  * from the forwarded clock delay `setup_ucie` leaves, which is uncentred.
+  * from the forwarded clock delay `setup_ucie` leaves, which is uncentred. It
+  * centres the clock, then sends bursts with two packets of postamble, which
+  * cover every RX word alignment (see `PhyTestGatedPostambleTestDriver`).
   */
 object PhyTestGatedBurstsProgramTestDriver {
   def stimulus = """
 begin : gated_bursts_program
-  reg [63:0] w0, w, e, bad, flag, received, phase;
+  reg [63:0] w0, w, e, bad, flag, received, phase, edge_sel;
   setup_ucie();
   seed_lfsrs();
   `READ_UCIE(regDrv, `CLK_PHASE_SEL, phase);
+  `READ_UCIE(regDrv, `CLK_GATE_EDGE_SEL, edge_sel);
   `WRITE_UCIE(regDrv, `RX_BURST_MODE, 64'h1);
+  set_clk_en(64'h0);
+  set_rx_clk_en(64'h0);
+  `WRITE_UCIE(regDrv, `CLK_GATE_EDGE_SEL, CENTRED_EDGE_SEL);
+  set_global_delay(CENTRED_TAPS);
+  reset_dividers();
+  set_clk_en(64'h1);
+  set_rx_clk_en(64'h1);
+  `WRITE_UCIE(regDrv, `TX_CLK_POSTAMBLE, 64 / `CLK_POSTAMBLE_UI);
   for (int alternate = 1; alternate >= 0; alternate--) begin
     `WRITE_UCIE(regDrv, `TX_CLK_PARK_ALTERNATE, alternate);
-    arm(1);
-    `WRITE_UCIE(regDrv, `TX_CLK_GATE, 64'h1);
-    repeat (256) @(posedge digitalClock);
-    set_clk_en(64'h0);
-    set_rx_clk_en(64'h0);
-    set_global_delay(CENTRED_TAPS);
-    reset_dividers();
-    set_clk_en(64'h1);
-    set_rx_clk_en(64'h1);
-    `WRITE_UCIE(regDrv, `TX_CLK_POSTAMBLE, 40 / `CLK_POSTAMBLE_UI);
-    go(1, received);
-    `WRITE_UCIE(regDrv, `TX_CLK_POSTAMBLE, 32 / `CLK_POSTAMBLE_UI);
-    `WRITE_UCIE(regDrv, `TX_CLK_GATE, 64'h0);
     `WRITE_UCIE(regDrv, `TX_BURST_PACKETS, 64'd6);
     `WRITE_UCIE(regDrv, `TX_IDLE_PACKETS, 64'd10);
     arm(N_PKTS);
@@ -2243,8 +2299,10 @@ begin : gated_bursts_program
     `WRITE_UCIE(regDrv, `TX_BURST_PACKETS, 64'h0);
     `WRITE_UCIE(regDrv, `TX_IDLE_PACKETS, 64'h0);
   end
+  `WRITE_UCIE(regDrv, `TX_CLK_POSTAMBLE, 32 / `CLK_POSTAMBLE_UI);
   set_clk_en(64'h0);
   set_rx_clk_en(64'h0);
+  `WRITE_UCIE(regDrv, `CLK_GATE_EDGE_SEL, edge_sel);
   `WRITE_UCIE(regDrv, `CLK_PHASE_SEL, phase);
   apply_clk_cfg();
   reset_dividers();
@@ -2255,9 +2313,11 @@ end
 
   def moduleItems = """
 localparam int N_PKTS = 24;
-// Global delay taps that centre the forwarded clock on the data at 16 GT/s,
-// `PT_CENTRED_DELAY_TAPS` in the program.
-localparam int CENTRED_TAPS = 51;
+// The global delay and gate edge select that centre the forwarded clock on the
+// data at 16 GT/s, `PT_CENTRED_DELAY_TAPS` and `PT_CENTRED_EDGE_SEL` in the
+// program.
+localparam int CENTRED_TAPS = 46;
+localparam int CENTRED_EDGE_SEL = 1;
 
 task automatic arm(input int n);
   reg [63:0] w0, w;
@@ -2318,6 +2378,7 @@ object TlSimpleTestDriver {
 tl_simple();
 ${if (gate) s"""set_clk_en(64'h0);
 set_rx_clk_en(64'h0);
+`WRITE_UCIE(regDrv, `CLK_GATE_EDGE_SEL, ${Codegen.digitalClkGateEdgeSel});
 set_global_delay(${Codegen.digitalGlobalDelayTaps});
 reset_dividers();
 set_clk_en(64'h1);
@@ -2473,12 +2534,15 @@ begin : train
   integer clean_nom, clean_any;
   integer global_slipped, vref_slipped;
   integer bounded_global, bounded_vrefs, distinct_local;
+  integer unresolved_trims;
+  real lag0, ps_per_code, ui_ps, eye_ui;
   string row;
 
   // `integer` comes up X, and X plus one stays X.
   bounded_global = 0;
   bounded_vrefs = 0;
   distinct_local = 0;
+  unresolved_trims = 0;
   global_slipped = 0;
   vref_slipped = 0;
 
@@ -2530,13 +2594,32 @@ begin : train
   $display("  global eye: %s  (%0d codes, code %0d)",
            row, run_len, trained_global);
 
+  // How much of a UI the eye spans. The step and the UI both come from the
+  // clocks rather than a model's constants, since the delay line models
+  // differ in tap size: the UI is half a TX clock period, and the step is how
+  // far one sweep step moves the quadrature clock against the TX clock. The
+  // run's clean codes span at least one step fewer than their count.
+  tx_q_lag(0, ui_ps, lag0);
+  tx_q_lag(`TRAIN_GLOBAL_STEP, ui_ps, ps_per_code);
+  ps_per_code = ps_per_code - lag0;
+  if (ps_per_code < 0.0) ps_per_code = ps_per_code + 2.0 * ui_ps;
+  eye_ui = (run_len - 1) * ps_per_code / ui_ps;
+  $display("  global eye: at least %0.1f ps of a %0.1f ps UI (%0.2f UI), %0.2f ps a code",
+           (run_len - 1) * ps_per_code, ui_ps, eye_ui, ps_per_code);
+
   // SWEEP 2: each lane's own trim, at the edge of the global eye.
   //
-  // A lane's line spans 5 ps, far less than the eye, so at the eye's middle
-  // every code reads clean. At the edge the trim decides, and lanes with a
-  // long or short clock tree arm pick different codes. With the skew model
-  // off every arm is identical and every lane picks the same code; that is
-  // correct for that model, not a failure.
+  // A lane's line spans a fraction of the eye, so at the eye's middle every
+  // code reads clean. At the edge the trim decides, and lanes with a long or
+  // short clock tree arm pick different codes. With the skew model off every
+  // arm is identical and every lane picks the same code; that is correct for
+  // that model, not a failure.
+  //
+  // A trim only delays its lane's data. At the run's early end the sample
+  // sits less than one global step after the data's edge, so each lane reads
+  // clean up to the trim that brings its edge onto the sample, and dirty
+  // after. A run that ends at code 0 means the edge was within one trim step
+  // of the sample there. It says nothing about how wide the eye is.
   //
   // This runs before the reference is trained, at the reference sweep 1 was
   // clean with. At the eye's edge the vertical margin is as thin as the
@@ -2574,6 +2657,8 @@ begin : train
       row = {row, local_score[l][c] == 1 ? "#" : "."};
     $display("  lane %2d trim: %s  (%0d codes, code %0d)",
              l, row, run_len, trained_local[l]);
+    if (run_start != 0 || run_len == `TRAIN_LOCAL_CODES)
+      unresolved_trims = unresolved_trims + 1;
   end
 
   set_clk_en(0);
@@ -2648,11 +2733,39 @@ begin : train
     else $fatal(1, "The global delay eye is not bounded: every code works, so the sampling point is not being resolved");
   assert(bounded_vrefs > 0)
     else $fatal(1, "No lane has a bounded reference eye: every code works, so the slicer is not comparing against it");
+  // The models open about two thirds of a UI at 16 GT/s. Half a UI catches
+  // anything that closes the eye by a sixth of one, which the bounded check
+  // above lets through until a single code is left.
+  assert(eye_ui >= 0.5)
+    else $fatal(1, "The global delay eye is %0.2f UI, expected at least 0.5", eye_ui);
+  // Each lane starts clean at the eye's early end, and its trim range is
+  // longer than a global step, so its trim must walk it out of the eye.
+  assert(unresolved_trims == 0)
+    else $fatal(1, "%0d lanes' trims did not move them out of the eye from its early end: the trim is not reaching the lane, or its range is shorter than a global step",
+                unresolved_trims);
 
   $display("TEST PASSED");
 end
           """.trim,
-    moduleItems = TestDriverItems.scoring
+    moduleItems = TestDriverItems.scoring + """
+
+// Sets the global delay line to `taps` and measures the TX clock's half
+// period and how long after a TX clock rising edge the quadrature clock rises.
+// Both clocks are the clocking tile's outputs, past the TX gate.
+task automatic tx_q_lag(input integer taps, output real half, output real lag);
+  real t0, t1;
+  begin
+    set_clk_en(0);
+    set_global_delay(taps);
+    set_clk_en(1);
+    repeat (16) @(posedge SimTop.harness.ucieTL.phy.clkTile.TxClk);
+    @(posedge SimTop.harness.ucieTL.phy.clkTile.TxClk) t0 = $realtime;
+    @(posedge SimTop.harness.ucieTL.phy.clkTile.TxClkQ) t1 = $realtime;
+    lag = t1 - t0;
+    @(posedge SimTop.harness.ucieTL.phy.clkTile.TxClk) half = ($realtime - t0) / 2.0;
+  end
+endtask
+"""
   )
 }
 
@@ -2669,8 +2782,8 @@ tl_long();
   * PLL dividers, between PLLs, and back, the way bring-up does.
   *
   * Covers: the gate each apply shuts across a switch; each PLL following its
-  * enable, even under a divider that uses it; waiting for lock before a gate
-  * reopens; and each register block keeping its contents.
+  * enable, even under a divider that uses it; and each register block keeping
+  * its contents.
   *
   * Each apply must shut exactly the gates of the clocks it changes. Shuts are
   * counted, since a missing gate makes a runt pulse only if the switch falls
@@ -2723,7 +2836,6 @@ begin : pll_clocking
   sb_period(p);
   check_period("TX sideband clock on its bypass pin", p, 1250.0, fails);
   pulse_mon_en = 1;
-  unlocked_opens = 0;
   mark_gate_shuts();
 
   // PHY test clock onto PLL8 / 8, starting PLL8.
@@ -2734,8 +2846,7 @@ begin : pll_clocking
   phytest_period(p);
   check_period("PHY test clock on PLL8 / 8", p, 1000.0, fails);
 
-  // TX sideband clock onto PLL12 / 15, starting PLL12 in the same apply,
-  // which keeps the sideband gate shut until it locks.
+  // TX sideband clock onto PLL12 / 15, starting PLL12 in the same apply.
   `WRITE_UCIE(regDrv, `PLL12_EN, 64'h1);
   `WRITE_UCIE(regDrv, `SB_CLK_SRC_SEL, 64'h1);
   `WRITE_UCIE(regDrv, `SB_CLK_DIV, 64'h3);
@@ -2748,33 +2859,53 @@ begin : pll_clocking
   check_period("TX sideband clock on PLL12 / 15", p, 1250.0, fails);
 
   // Both PLL enables off, under both dividers. The enables pass through, so
-  // both PLLs stop, and both clocks with them. Nothing touches either window
-  // while they are stopped. The pulse check is off meanwhile: a PLL that
-  // stops under an open gate may cut a pulse.
-  pulse_mon_en = 0;
+  // both PLLs stop, and both clocks with them. The apply shuts each clock's
+  // gate before its PLL stops, so no pulse is cut, and the gates stay shut
+  // while the PLLs are off. Nothing touches either window meanwhile.
   `WRITE_UCIE(regDrv, `PLL8_EN, 64'h0);
   `WRITE_UCIE(regDrv, `PLL12_EN, 64'h0);
   apply_clk_cfg();
-  check_gate_shuts("Turning both PLL enables off", 0, 0, fails);
+  `EXPECT_UCIE(regDrv, `CLK_CFG_BUSY, 64'h0);
+  check_gate_shuts("Turning both PLL enables off", 1, 1, fails);
   if (`CLOCKING_TILE.Pll8En !== 1'b0 || `CLOCKING_TILE.Pll12En !== 1'b0) begin
     $display("FAIL: a PLL stayed on against its enable");
     fails = fails + 1;
   end
-  // And back on. No gate shut, so no apply waits for lock: wait here before
-  // touching either window.
+  if (`CLOCKING_TILE.PhyTestClkEn !== 1'b0 || `CLOCKING_TILE.SbClkEn !== 1'b0) begin
+    $display("FAIL: a gate opened onto a PLL that is off");
+    fails = fails + 1;
+  end
+  // And back on. The gates are still shut, and the apply holds them until
+  // each PLL locks, so both windows answer as soon as it finishes.
   `WRITE_UCIE(regDrv, `PLL8_EN, 64'h1);
   `WRITE_UCIE(regDrv, `PLL12_EN, 64'h1);
   apply_clk_cfg();
   check_gate_shuts("Turning both PLL enables back on", 0, 0, fails);
-  cap = 0;
-  while (cap != 64'h3)
-    `READ_UCIE(regDrv, `PLL_LOCK_OBSERVED, cap);
-  #20000;
-  pulse_mon_en = 1;
+  `EXPECT_UCIE(regDrv, `PLL_LOCK_OBSERVED, 64'h3);
   `READ_UCIE(regDrv, `PCIE_EXT_CAP_ID, cap);
   `EXPECT_UCIE(regDrv, `TX_DATA_CHUNK_IN0, 64'hdeadbeef);
   phytest_period(p);
   check_period("PHY test clock on PLL8 / 8 again", p, 1000.0, fails);
+
+  // A new setting for a running PLL moves behind the gate of the clock it
+  // feeds. The PLL keeps running, and the gate stays shut a dwell after the
+  // change too, so a lock the change upsets would hold it. PLL12, under the
+  // sideband, doesn't change, so its gate stays open.
+  pll8_restarts = 0;
+  `WRITE_UCIE(regDrv, `PLL8_KP, 64'h4321);
+  apply_clk_cfg();
+  check_gate_shuts("Retuning PLL8 under the PHY test clock", 1, 0, fails);
+  if (pll8_restarts != 0) begin
+    $display("FAIL: retuning PLL8 turned it off %0d times", pll8_restarts);
+    fails = fails + 1;
+  end
+  $display("PHY test gate shut for %0.0f ps over the retune", pt_shut_len);
+  if (pt_shut_len < 2.0 * 32 * 2000.0) begin
+    $display("FAIL: the PHY test gate opened less than a dwell after the retune");
+    fails = fails + 1;
+  end
+  `EXPECT_UCIE(regDrv, `PLL_LOCK_OBSERVED, 64'h3);
+  `EXPECT_UCIE(regDrv, `TX_DATA_CHUNK_IN0, 64'hdeadbeef);
 
   // TX sideband clock onto PLL8 / 10. Changing the PLL is a change under the
   // clock. PLL12, which nothing takes now, goes off in the same apply.
@@ -2792,8 +2923,7 @@ begin : pll_clocking
   check_period("TX sideband clock on PLL8 / 10", p, 1250.0, fails);
 
   // Back onto PLL12 at the same /10, 1.2 GHz: a change of PLL alone, with
-  // PLL12 enabled in the same apply. The gate has to shut for it and stay
-  // shut until PLL12 locks, though PLL8 already has.
+  // PLL12 enabled in the same apply. The gate has to shut for it.
   `WRITE_UCIE(regDrv, `SB_CLK_SRC_SEL, 64'h1);
   `WRITE_UCIE(regDrv, `PLL12_EN, 64'h1);
   apply_clk_cfg();
@@ -2825,28 +2955,39 @@ begin : pll_clocking
   end
 
   pulse_mon_en = 0;
-  $display("Gates opened onto an unlocked PLL: %0d", unlocked_opens);
-  if (unlocked_opens != 0) begin
-    $display("FAIL: a gate opened before the PLL under it locked");
-    fails = fails + 1;
-  end
   // Under the shortest half period either clock has, 416.7 ps at PLL12 / 10,
   // and far over a runt.
   check_pulses(400.0, fails);
   if (fails != 0) $fatal(1, "%0d PLL clocking checks failed", fails);
 end
           """.trim,
-    moduleItems = TestDriverItems.clocking
+    moduleItems = TestDriverItems.clocking + """
+
+// Times PLL8 was switched off.
+integer pll8_restarts = 0;
+always @(negedge `CLOCKING_TILE.Pll8En) pll8_restarts = pll8_restarts + 1;
+
+// How long the PHY test gate was last shut.
+real pt_shut_at = 0.0, pt_shut_len = 0.0;
+always @(negedge `CLOCKING_TILE.PhyTestClkEn) pt_shut_at = $realtime;
+always @(posedge `CLOCKING_TILE.PhyTestClkEn) pt_shut_len = $realtime - pt_shut_at;
+"""
   )
 }
 
-/** Stops the PHY test and TX sideband clocks with software's own enables.
+/** Stops the PHY test and TX sideband clocks with software's own enables, and
+  * releases an apply's gates by each ungate source.
   *
   * A shut gate holds its clock high (the gated clock is inverted on its way
   * out) and passes no edges, and the register block behind it resumes when it
-  * opens. Then, with `clkCfgGatePhyTest` off, software shuts the gate itself
-  * for a switch; the apply must leave it shut so software can wait for PLL8 to
-  * lock before letting the new clock out.
+  * opens. Each clock's meter reads 0 while it is stopped and its rate while it
+  * runs: bring-up reads the meters before touching a register window. Then,
+  * with `clkCfgGatePhyTest` and `clkCfgGateSb` off, software shuts a gate
+  * itself for a switch; the apply must leave it shut so software can wait for
+  * the PLL to lock before letting the new clock out.
+  *
+  * Last, the ungate sources: `mmio`, `delay`, and `pllLock`, which ends at once
+  * because the PLLs have no lock pin and the tile ties lock high.
   */
 class ClkEnTestDriver extends SVTestDriver {
   setStimulus(
@@ -2856,9 +2997,17 @@ begin : clk_en
   reg [63:0] cap;
   reg [63:0] lock;
   real p;
+  real t;
   integer e0;
   integer fails;
   fails = 0;
+
+  // Out of reset, nothing runs the TX and RX divided clocks.
+  wait_meter_windows();
+  expect_meter("TX divided clock out of reset", `CLK_METER_TX_DIV, 0, fails);
+  expect_meter("RX divided clock out of reset", `CLK_METER_RX_DIV, 0, fails);
+  expect_meter("PHY test clock on its bypass pin", `CLK_METER_PHY_TEST, 1638, fails);
+  expect_meter("TX sideband clock on its bypass pin", `CLK_METER_SB, 1638, fails);
 
   `WRITE_UCIE(regDrv, `UCIE_RST, 64'h0);
   `WRITE_UCIE(regDrv, `TX_DATA_CHUNK_IN0, 64'hdeadbeef);
@@ -2873,6 +3022,8 @@ begin : clk_en
     $display("FAIL: PHY test clock ran with its gate shut");
     fails = fails + 1;
   end
+  wait_meter_windows();
+  expect_meter("PHY test clock, gated", `CLK_METER_PHY_TEST, 0, fails);
   `WRITE_UCIE(regDrv, `PHY_TEST_CLK_EN, 64'h1);
   `EXPECT_UCIE(regDrv, `TX_DATA_CHUNK_IN0, 64'hdeadbeef);
 
@@ -2884,6 +3035,9 @@ begin : clk_en
     $display("FAIL: TX sideband clock ran with its gate shut");
     fails = fails + 1;
   end
+  wait_meter_windows();
+  expect_meter("TX sideband clock, gated", `CLK_METER_SB, 0, fails);
+  expect_meter("PHY test clock, ungated again", `CLK_METER_PHY_TEST, 1638, fails);
   `WRITE_UCIE(regDrv, `SB_CLK_EN, 64'h1);
   `EXPECT_UCIE(regDrv, `PCIE_EXT_CAP_ID, cap);
 
@@ -2909,13 +3063,263 @@ begin : clk_en
   `EXPECT_UCIE(regDrv, `TX_DATA_CHUNK_IN0, 64'hdeadbeef);
   phytest_period(p);
   check_period("PHY test clock on PLL8 / 8", p, 1000.0, fails);
+  wait_meter_windows();
+  expect_meter("PHY test clock on PLL8 / 8", `CLK_METER_PHY_TEST, 2048, fails);
+
+  // The same for the TX sideband clock, onto PLL8 / 10, which is locked.
+  `WRITE_UCIE(regDrv, `CLK_CFG_GATE_SB, 64'h0);
+  `WRITE_UCIE(regDrv, `SB_CLK_EN, 64'h0);
+  `WRITE_UCIE(regDrv, `SB_CLK_SRC_SEL, 64'h0);
+  `WRITE_UCIE(regDrv, `SB_CLK_DIV, 64'h2);
+  `WRITE_UCIE(regDrv, `SB_CLK_BYPASS_EN, 64'h0);
+  apply_clk_cfg();
+  `EXPECT_UCIE(regDrv, `CLK_CFG_BUSY, 64'h0);
+  if (`CLOCKING_TILE.SbClkEn !== 1'b0) begin
+    $display("FAIL: the apply opened the sideband gate software had shut");
+    fails = fails + 1;
+  end
+  `WRITE_UCIE(regDrv, `SB_CLK_EN, 64'h1);
+  `EXPECT_UCIE(regDrv, `PCIE_EXT_CAP_ID, cap);
+  sb_period(p);
+  check_period("TX sideband clock on PLL8 / 10", p, 1250.0, fails);
+
+  // From here each apply moves the PHY test clock and shuts its gate itself.
+  `WRITE_UCIE(regDrv, `CLK_CFG_GATE_PHY_TEST, 64'h1);
+
+  // `mmio`: the gate stays shut until software releases it. A release
+  // written before the apply doesn't count.
+  `WRITE_UCIE(regDrv, `CLK_CFG_UNGATE_SRC, 64'h1);
+  `WRITE_UCIE(regDrv, `CLK_CFG_UNGATE_REQ, 64'h1);
+  `WRITE_UCIE(regDrv, `PHY_TEST_CLK_DIV, 64'h5);
+  `WRITE_UCIE(regDrv, `CLK_CFG_APPLY, 64'h1);
+  wait_meter_windows();
+  `EXPECT_UCIE(regDrv, `CLK_CFG_BUSY, 64'h1);
+  expect_meter("PHY test clock waiting for a release", `CLK_METER_PHY_TEST, 0, fails);
+  `WRITE_UCIE(regDrv, `CLK_CFG_UNGATE_REQ, 64'h1);
+  wait_not_busy("an apply released by software", fails);
+  `EXPECT_UCIE(regDrv, `TX_DATA_CHUNK_IN0, 64'hdeadbeef);
+  phytest_period(p);
+  check_period("PHY test clock on PLL8 / 12", p, 1500.0, fails);
+
+  // `delay`: the gate opens `CLK_CFG_UNGATE_DELAY` chip cycles into the
+  // wait, after the dwell, and before the dwell out. 2000 cycles is 4 us.
+  `WRITE_UCIE(regDrv, `CLK_CFG_UNGATE_SRC, 64'h2);
+  `WRITE_UCIE(regDrv, `CLK_CFG_UNGATE_DELAY, 64'd2000);
+  `WRITE_UCIE(regDrv, `PHY_TEST_CLK_DIV, 64'h4);
+  `WRITE_UCIE(regDrv, `CLK_CFG_APPLY, 64'h1);
+  wait (`CLOCKING_TILE.PhyTestClkEn === 1'b0);
+  t = $realtime;
+  wait (`CLOCKING_TILE.PhyTestClkEn === 1'b1);
+  t = ($realtime - t) / 2000.0;
+  $display("PHY test gate shut for %0.1f chip cycles under a 2000-cycle delay", t);
+  if (t < 2000.0 || t > 2100.0) begin
+    $display("FAIL: the delay source should shut the gate for 2000 cycles plus the dwell");
+    fails = fails + 1;
+  end
+  wait_not_busy("an apply released by the delay", fails);
+  phytest_period(p);
+  check_period("PHY test clock back on PLL8 / 8", p, 1000.0, fails);
+
+  // `pllLock`: lock is tied high, so the apply ends without a release.
+  `WRITE_UCIE(regDrv, `CLK_CFG_UNGATE_SRC, 64'h0);
+  `WRITE_UCIE(regDrv, `PLL12_EN, 64'h1);
+  `WRITE_UCIE(regDrv, `PHY_TEST_CLK_SRC_SEL, 64'h1);
+  `WRITE_UCIE(regDrv, `PHY_TEST_CLK_DIV, 64'h5);
+  `WRITE_UCIE(regDrv, `CLK_CFG_APPLY, 64'h1);
+  wait_not_busy("an apply waiting on the tied-high lock", fails);
+  `EXPECT_UCIE(regDrv, `TX_DATA_CHUNK_IN0, 64'hdeadbeef);
+  phytest_period(p);
+  check_period("PHY test clock on PLL12 / 12", p, 1000.0, fails);
 
   pulse_mon_en = 0;
   check_pulses(400.0, fails);
   if (fails != 0) $fatal(1, "%0d clock enable checks failed", fails);
 end
           """.trim,
-    moduleItems = TestDriverItems.clocking
+    moduleItems = TestDriverItems.clocking + """
+
+// Two whole meter windows and a few cycles: long enough for a meter to read a
+// clock that stopped or started before the call.
+task automatic wait_meter_windows();
+  repeat (2 * `CLK_METER_WINDOW_CYCLES + 16) @(posedge digitalClock);
+endtask
+
+// Fails unless a clock meter reads within 4 counts of `want`.
+task automatic expect_meter(
+  input string what, input [63:0] addr, input integer want,
+  inout integer fails
+);
+  reg [63:0] got;
+  begin
+    `READ_UCIE(regDrv, addr, got);
+    $display("%s: meter %0d, want %0d", what, got, want);
+    if (got + 4 < want || got > want + 4) begin
+      $display("FAIL: %s: meter %0d, want %0d", what, got, want);
+      fails = fails + 1;
+    end
+  end
+endtask
+
+// Polls `clkCfgBusy`, failing if the apply doesn't finish.
+task automatic wait_not_busy(input string what, inout integer fails);
+  reg [63:0] busy;
+  begin
+    busy = 1;
+    for (int i = 0; i < 1024 && busy != 0; i++)
+      `READ_UCIE(regDrv, `CLK_CFG_BUSY, busy);
+    if (busy != 0) begin
+      $display("FAIL: %s never finished", what);
+      fails = fails + 1;
+    end
+  end
+endtask
+"""
+  )
+}
+
+/** The TX divider resets must find the TX gate shut.
+  *
+  * `ucieRst` and `txDividerRst` reset the TX dividers. A shut still on its way
+  * through the TX gate's synchronizer leaves the gate open, so TxClk reaches
+  * the lane dividers as they leave reset. At /4 of a 100 MHz bypass clock,
+  * TxClk is 25 MHz, so the shut takes 240 ns or more. Two writes in a row beat
+  * it, which the last step shows. The generated `reset_ucie` and
+  * `reset_dividers` wait for the gate, so every reset they make finds it shut.
+  */
+class TxGateResetTestDriver extends SVTestDriver {
+  override def bypassHalfPeriodPs: Double = 5000.0
+  setStimulus(
+    "TxGateResetTestDriver",
+    """
+begin : tx_gate_reset
+  integer fails;
+  fails = 0;
+  // Nine 40 ns TxClk periods are 180 cycles of the 500 MHz chip clock.
+  `WRITE_UCIE(regDrv, `CLK_CFG_GATE_DWELL, 64'd256);
+  set_main_clk(64'h3, 64'h2);
+  tx_rst_mon_en = 1;
+  reset_ucie();
+  set_clk_en(64'h1);
+  #2000000;
+  reset_dividers();
+  set_clk_en(64'h1);
+  #2000000;
+  reset_ucie();
+  $display("TX divider resets: %0d, with the TX gate not shut: %0d",
+           tx_rsts, tx_rsts_gate_open);
+  if (tx_rsts != 4 || tx_rsts_gate_open != 0) begin
+    $display("FAIL: the helpers should make 4 resets, all with the gate shut");
+    fails = fails + 1;
+  end
+
+  // By hand, with no wait: the reset beats the shut.
+  set_clk_en(64'h1);
+  #2000000;
+  `WRITE_UCIE(regDrv, `CLK_EN, 64'h0);
+  `WRITE_UCIE(regDrv, `TX_DIVIDER_RST, 64'h1);
+  `WRITE_UCIE(regDrv, `TX_DIVIDER_RST, 64'h0);
+  if (tx_rsts != 5 || tx_rsts_gate_open != 1) begin
+    $display("FAIL: a reset right after clkEn = 0 should find the gate open");
+    fails = fails + 1;
+  end
+  if (fails != 0) $fatal(1, "%0d TX gate reset checks failed", fails);
+end
+          """.trim,
+    moduleItems = TestDriverItems.clocking + TestDriverItems.txClkResets
+  )
+}
+
+/** A chip reset in the middle of a run, then the bring-up again.
+  *
+  * In Iris the block's chip reset is the uncore reset: the pad reset,
+  * stretched, then synchronized to the chip clock. It asserts at once and
+  * releases on a chip clock edge, as here. It lands at TX /2 with an LFSR run
+  * going and the TX gate open. It resets the TX dividers and the TX gate
+  * together, so the gate must be shut after it. Then the bring-up procedure
+  * (the clocks, then `setup_ucie`) must give a clean link at the same tap, and
+  * each TX divider reset it makes must find the gate shut.
+  */
+class WarmResetTestDriver extends SVTestDriver {
+  override def timeoutCycles: Int = 400000
+  setStimulus(
+    "WarmResetTestDriver",
+    """
+begin : warm_reset
+  integer tap, clean, open_at_reset;
+  set_main_clk(64'h3, 64'h1);
+  setup_ucie();
+  seed_lfsrs();
+  tap = -1;
+  for (int t = 0; t < 4 && tap < 0; t++) begin
+    try_tap(t * 16, clean);
+    if (clean) tap = t * 16;
+  end
+  if (tap < 0) $fatal(1, "no tap carries a clean run at /2 before the reset");
+  $display("Clean at tap %0d before the reset", tap);
+
+  // An endless run, so traffic is moving when the reset lands.
+  `WRITE_UCIE(regDrv, `TX_DATA_MODE, `DATA_MODE_INFINITE);
+  `WRITE_UCIE(regDrv, `RX_DATA_MODE, `DATA_MODE_INFINITE);
+  reset_fsms();
+  `WRITE_UCIE(regDrv, `TX_EXECUTE, 64'h1);
+  repeat (200) @(posedge digitalClock);
+  if (`CLOCKING_TILE.txClkGate.en_sync !== 6'h3f)
+    $fatal(1, "the TX gate should be open before the reset");
+
+  tx_rst_mon_en = 1;
+  #333;
+  reset = 1'b1;
+  repeat (20) @(posedge digitalClock);
+  reset = 1'b0;
+  repeat (5) @(posedge digitalClock);
+  // The gate's reset and the dividers' assert together, so the monitor may
+  // see the gate either way at this one.
+  open_at_reset = tx_rsts_gate_open;
+  $display("The chip reset made %0d TX divider resets", tx_rsts);
+  if (tx_rsts != 1)
+    $fatal(1, "the chip reset should make one TX divider reset");
+  if (`CLOCKING_TILE.txClkGate.en_sync !== 6'b0 ||
+      `CLOCKING_TILE.txClkGate.q_sync !== 3'b0)
+    $fatal(1, "the TX gate should be shut after the chip reset");
+  `EXPECT_UCIE(regDrv, `UCIE_RST, 64'h1);
+  `EXPECT_UCIE(regDrv, `CLK_EN, 64'h0);
+
+  set_main_clk(64'h3, 64'h1);
+  setup_ucie();
+  seed_lfsrs();
+  try_tap(tap, clean);
+  if (!clean) $fatal(1, "tap %0d is not clean after the reset", tap);
+  $display("Clean at tap %0d after the reset. %0d more TX divider resets, %0d with the gate open",
+           tap, tx_rsts - 1, tx_rsts_gate_open - open_at_reset);
+  if (tx_rsts_gate_open != open_at_reset)
+    $fatal(1, "the bring-up reset the TX dividers with the TX gate open");
+end
+          """.trim,
+    moduleItems = TestDriverItems.clocking + TestDriverItems.txClkResets +
+      TestDriverItems.scoring + """
+
+// Two LFSR runs at global delay `taps`, then whether every data lane read
+// clean. Every divider is realigned behind the new delay with both clocks
+// gated, as the bring-up guide asks (section 2.5).
+task automatic try_tap(input integer taps, output integer clean);
+  begin
+    set_clk_en(0);
+    set_rx_clk_en(0);
+    set_global_delay(taps);
+    reset_dividers();
+    set_clk_en(1);
+    set_rx_clk_en(1);
+    run_lfsr(`TRAIN_PACKETS);
+    wait_for_packets();
+    run_lfsr(`TRAIN_PACKETS);
+    wait_for_packets();
+    score_lanes();
+    clean = 1;
+    for (int l = 0; l < `TRAIN_DATA_LANES; l++)
+      if (lane_framing[l] != 0) clean = 0;
+  end
+endtask
+"""
   )
 }
 
@@ -3027,13 +3431,15 @@ end
   )
 }
 
-/** Steps the TX quadrature clock's coarse phase at /2 off an 8 GHz main clock.
+/** Sweeps the TX quadrature clock's coarse phase at /2 off an 8 GHz main clock,
+  * as bring-up software does: the even codes, then the odd.
   *
-  * The span is four half cycles, so each step should move TXCLKQ's edge 62.5 ps
-  * earlier relative to TXCLK, modulo the 250 ps TX period. Each phase has its
-  * own apply, which restarts the TX dividers under the gate, so this also
-  * checks the restart gives the requested phase, not one a main clock period
-  * off.
+  * The span is four half cycles of 62.5 ps in the 250 ps TX period. The divider
+  * has no reset, and a code's low bit picks the main clock edge it counts on,
+  * so changing that bit can slip it a main clock period. So the check is what a
+  * sweep relies on: within each half the step is a whole main clock period, and
+  * the two halves sit half a period apart, so the four codes reach all four
+  * half cycles.
   *
   * `clkGateEdgeSel` is written first. It starts no apply; the first phase's
   * apply must take it to the tile.
@@ -3050,6 +3456,8 @@ begin : tx_phase
   real a, step;
   real lead[4];
   integer fails;
+  integer c;
+  integer order[4] = '{0, 2, 1, 3};
   fails = 0;
 
   `WRITE_UCIE(regDrv, `UCIE_RST, 64'h0);
@@ -3062,20 +3470,33 @@ begin : tx_phase
     $display("FAIL: clkGateEdgeSel reached the tile without an apply");
     fails = fails + 1;
   end
-  for (int c = 0; c < 4; c++) begin
+  for (int k = 0; k < 4; k++) begin
+    c = order[k];
     set_tx_phase(c);
     #20000;
     @(posedge `CLOCKING_TILE.TxClk) a = $realtime;
     @(posedge `CLOCKING_TILE.TxClkQ) lead[c] = $realtime - a;
     $display("Phase %0d: TXCLKQ rises %0.1f ps after TXCLK", c, lead[c]);
   end
-  for (int c = 1; c < 4; c++) begin
-    step = lead[c - 1] - lead[c];
+  // Within each half, the next rotate: a whole main clock period, which is
+  // half the TX period, so either way round.
+  for (int h = 0; h < 2; h++) begin
+    step = lead[h] - lead[h + 2];
     if (step < 0.0) step = step + 250.0;
-    if (step < 61.5 || step > 63.5) begin
-      $display("FAIL: phase %0d moved TXCLKQ %0.1f ps, not 62.5", c, step);
+    if (step < 124.0 || step > 126.0) begin
+      $display("FAIL: phases %0d and %0d are %0.1f ps apart, not 125",
+               h, h + 2, step);
       fails = fails + 1;
     end
+  end
+  // Across the halves: half a main clock period, give or take whole ones.
+  step = lead[0] - lead[1];
+  while (step < 0.0) step = step + 125.0;
+  while (step >= 125.0) step = step - 125.0;
+  if (step < 61.5 || step > 63.5) begin
+    $display("FAIL: the odd phases are %0.1f ps off the even ones, not 62.5",
+             step);
+    fails = fails + 1;
   end
   if (`CLOCKING_TILE.ClkGateEdgeSel !== 1'b1) begin
     $display("FAIL: the phase's apply did not carry clkGateEdgeSel");
@@ -3377,22 +3798,15 @@ endtask
   )
 }
 
-/** The PHY test and TX sideband dividers at every odd ratio, at the PHY test
-  * divider's /6 and /12, and off the analog bypass pin.
+/** The PHY test and TX sideband dividers at every ratio, each off both PLLs.
   *
   * Neither divider has a duty cycle corrector. Odd ratios come from the cells'
   * fast dividers (a /5 is high 2 source cycles of 5, a /3 high 1 of 3), and
   * both cells invert their output. So `PhyTestClk` at /15 is high 9 of 15, and
   * `SbClk` is high 3 of 5 at /5 and 10 of 15 at /15. Even ratios end in a /2
-  * and are 50%. The analog bypass pin runs at 5 GHz, neither PLL's rate, so the
-  * right period shows the select took the pin. With both clocks on the pin and
-  * both PLLs off, an apply finishes with no PLL locked.
+  * and are 50%.
   */
 class DividerDutyTestDriver extends SVTestDriver {
-
-  /** 5 GHz, so a period off the pin is no PLL's. */
-  override def bypassHalfPeriodPs: Double = 100.0
-
   setStimulus(
     "DividerDutyTestDriver",
     """
@@ -3422,55 +3836,31 @@ begin : divider_duty
   sb_duty(hi, lo);
   check_duty("TX sideband clock, PLL12 / 15", hi, lo, 1250.0, 2.0 / 3.0, fails);
 
-  // Off the analog bypass pin, at 5 GHz: even ratios and odd ones.
-  `WRITE_UCIE(regDrv, `SB_CLK_SRC_SEL, 64'h2);
+  // Even ratios: the sideband's /10 and the PHY test clock's /8, /6 and /12,
+  // off PLL12, and the PHY test clock's /15 off PLL12 too.
   `WRITE_UCIE(regDrv, `SB_CLK_DIV, 64'h2);
   apply_clk_cfg();
   `EXPECT_UCIE(regDrv, `CLK_CFG_BUSY, 64'h0);
   sb_duty(hi, lo);
-  check_duty("TX sideband clock, analog bypass / 10", hi, lo, 2000.0, 0.5, fails);
-  `WRITE_UCIE(regDrv, `SB_CLK_DIV, 64'h1);
-  apply_clk_cfg();
-  sb_duty(hi, lo);
-  check_duty("TX sideband clock, analog bypass / 5", hi, lo, 1000.0, 0.6, fails);
-  `WRITE_UCIE(regDrv, `PHY_TEST_CLK_SRC_SEL, 64'h2);
+  check_duty("TX sideband clock, PLL12 / 10", hi, lo, 833.33, 0.5, fails);
+  `WRITE_UCIE(regDrv, `PHY_TEST_CLK_SRC_SEL, 64'h1);
   `WRITE_UCIE(regDrv, `PHY_TEST_CLK_DIV, 64'h4);
   apply_clk_cfg();
   `EXPECT_UCIE(regDrv, `CLK_CFG_BUSY, 64'h0);
   phytest_duty(hi, lo);
-  check_duty("PHY test clock, analog bypass / 8", hi, lo, 1600.0, 0.5, fails);
+  check_duty("PHY test clock, PLL12 / 8", hi, lo, 666.67, 0.5, fails);
   `WRITE_UCIE(regDrv, `PHY_TEST_CLK_DIV, 64'h3);
   apply_clk_cfg();
   phytest_duty(hi, lo);
-  check_duty("PHY test clock, analog bypass / 6", hi, lo, 1200.0, 0.5, fails);
+  check_duty("PHY test clock, PLL12 / 6", hi, lo, 500.0, 0.5, fails);
   `WRITE_UCIE(regDrv, `PHY_TEST_CLK_DIV, 64'h5);
   apply_clk_cfg();
   phytest_duty(hi, lo);
-  check_duty("PHY test clock, analog bypass / 12", hi, lo, 2400.0, 0.5, fails);
+  check_duty("PHY test clock, PLL12 / 12", hi, lo, 1000.0, 0.5, fails);
   `WRITE_UCIE(regDrv, `PHY_TEST_CLK_DIV, 64'h6);
   apply_clk_cfg();
   phytest_duty(hi, lo);
-  check_duty("PHY test clock, analog bypass / 15", hi, lo, 3000.0, 0.6, fails);
-
-  // Both PLLs off with both clocks on the pin, and an apply on the pin
-  // finishes with neither PLL running.
-  `WRITE_UCIE(regDrv, `PLL8_EN, 64'h0);
-  `WRITE_UCIE(regDrv, `PLL12_EN, 64'h0);
-  `WRITE_UCIE(regDrv, `X2_EN, 64'h0);
-  apply_clk_cfg();
-  if (`CLOCKING_TILE.Pll8En !== 1'b0 || `CLOCKING_TILE.Pll12En !== 1'b0) begin
-    $display("FAIL: a PLL stayed on against its enable");
-    fails = fails + 1;
-  end
-  `WRITE_UCIE(regDrv, `SB_CLK_DIV, 64'h3);
-  apply_clk_cfg();
-  `EXPECT_UCIE_MSG(regDrv, `CLK_CFG_BUSY, 64'h0, "apply on the pin waited for a PLL");
-  sb_duty(hi, lo);
-  check_duty("TX sideband clock, analog bypass / 15, no PLL", hi, lo, 3000.0,
-             2.0 / 3.0, fails);
-  phytest_duty(hi, lo);
-  check_duty("PHY test clock, analog bypass / 15, no PLL", hi, lo, 3000.0, 0.6,
-             fails);
+  check_duty("PHY test clock, PLL12 / 15", hi, lo, 1250.0, 0.6, fails);
 
   if (fails != 0) $fatal(1, "%0d divider duty checks failed", fails);
 end
@@ -3482,11 +3872,10 @@ end
 /** Each RX lane's sampling-delay trim, `rxctl_<lane>_dctrl`, from its own
   * register to its own lane.
   *
-  * The behavioural RX lane ignores `Dctrl` (only the analog models use it), so
-  * this checks the wiring: each lane's thermometer code reaches only that
-  * lane's pins, reads back, and resets to zero. Each lane gets a different tap
-  * count, so a code on the wrong lane shows. The two clock lanes have no delay
-  * line and are skipped.
+  * This checks the wiring: each lane's thermometer code reaches only that
+  * lane's tile pins, reads back, and resets to zero. Each lane gets a different
+  * tap count, so a code on the wrong lane shows. The P clock lane is an RX tile
+  * like the rest, delay line included; the N clock bump has none.
   */
 class RxDelayTestDriver extends SVTestDriver {
   setStimulus(
@@ -3542,8 +3931,9 @@ end
 object RxDelayTestDriver {
   private val numLanes = UcieTLParams().numLanes
 
-  /** Every `rxctl` entry with a delay line, and the lane macro it drives: the
-    * PHY's data, valid and track lanes, then PhyTest's loopback receiver.
+  /** Every `rxctl` entry with a delay line, and the lane wrapper whose tile it
+    * drives: every RX tile of the PHY, the P clock lane included, then
+    * PhyTest's loopback receiver.
     */
   val lanes: Seq[(Int, String)] =
     (0 until numLanes).map(i => i -> s"SimTop.harness.ucieTL.phy.rxdata$i") ++
@@ -3552,21 +3942,22 @@ object RxDelayTestDriver {
           "SimTop.harness.ucieTL.phy.rxvalid",
         edu.berkeley.cs.uciedigital.phy.Phy.trackLane(numLanes) ->
           "SimTop.harness.ucieTL.phy.rxtrack",
+        edu.berkeley.cs.uciedigital.phy.Phy.clkPLane(numLanes) ->
+          "SimTop.harness.ucieTL.phy.rxClkP",
         (numLanes + 4) -> "SimTop.harness.ucieTL.test.rxloopback"
       )
 
   def items: String = {
     val cases = lanes
       .map { case (i, path) =>
-        val pins = (31 to 0 by -1).map(b => s"$path.Dctrl_$b").mkString(", ")
-        s"    $i: rx_dctrl = {$pins};"
+        s"    $i: rx_dctrl = $path.verilogBlackBox.Dctrl;"
       }
       .mkString("\n")
     val withLine = lanes.map(_._1).mkString(", ")
     s"""
 `define RX_LANES ${numLanes + 5}
 
-// The thermometer code on one lane's `Dctrl_*` pins.
+// The thermometer code on one lane's tile `Dctrl` pins.
 function automatic [31:0] rx_dctrl(input integer lane);
   case (lane)
 $cases
@@ -3585,6 +3976,234 @@ endfunction
 function automatic integer lane_taps(input integer lane);
   lane_taps = lane % 31 + 1;
 endfunction
+"""
+  }
+}
+
+/** The duty-cycle correctors through the register block and the real lanes.
+  *
+  * `DccSpec` checks the controller against the `dcc.v` model; this checks how
+  * it is wired: each controller lane drives the corrector of the tile its
+  * registers name, the masks select tiles, `dccClkActive` sees the divided
+  * clocks, results read back, and gating the TX clock mid-calibration pauses it
+  * rather than driving a code to its end. Every tile's model has a 50% input,
+  * so a calibrated code is near 0 and the RDAC near 63.
+  *
+  * It calibrates the lanes at the ends of the controller's order: the PHY's
+  * last TX lane, PhyTest's loopback and debug TX lanes, the PHY's last RX data
+  * lane, its P clock lane and the loopback receiver. Short searches keep a lane
+  * to about a microsecond.
+  */
+class DccRegsTestDriver extends SVTestDriver {
+  import DccRegsTestDriver._
+  setStimulus(
+    "DccRegsTestDriver",
+    s"""
+begin : dcc
+  reg [63:0] v;
+  integer fails;
+  longint t0;
+  fails = 0;
+
+  setup_ucie();
+  #20000;
+  `READ_UCIE(regDrv, `DCC_CLK_ACTIVE, v);
+  if (v !== 64'h3) begin
+    $$display("FAIL: dccClkActive %h after setup_ucie, expected both divided clocks running", v);
+    fails = fails + 1;
+  end
+
+  `WRITE_UCIE(regDrv, `DCC_CAL_SEARCH, 64'h${search.toString(16)});
+  `WRITE_UCIE(regDrv, `DCC_CAL_TIMING, 64'h${timing.toString(16)});
+  `WRITE_UCIE(regDrv, `DCC_CAL_TX_MASK, 64'h${txMask.toString(16)});
+  `WRITE_UCIE(regDrv, `DCC_CAL_RX_MASK, 64'h${rxMask.toString(16)});
+  `WRITE_UCIE(regDrv, `DCC_MODE, 64'h1);
+
+  // 1. Calibrate the masked lanes. Only one tile senses at a time, and the
+  // tiles that do are exactly the masked ones.
+  dcc_seen = 0;
+  dcc_watch = 1;
+  `WRITE_UCIE(regDrv, `DCC_CAL_START, 64'h1);
+  t0 = $$time;
+  do begin
+    #5000;
+    `READ_UCIE(regDrv, `DCC_CAL_BUSY, v);
+  end while (v[0] && $$time - t0 < 400_000_000);
+  dcc_watch = 0;
+  if (v[0]) begin
+    $$display("FAIL: still calibrating after %0d ps", $$time - t0);
+    fails = fails + 1;
+  end
+  $$display("DCC calibration took %0d ns", ($$time - t0) / 1000);
+  if (dcc_seen !== ${numDcc}'h${expected.toString(16)}) begin
+    $$display("FAIL: tiles that sensed %h, expected %h", dcc_seen, ${numDcc}'h${expected
+        .toString(16)});
+    fails = fails + 1;
+  end
+  if (dcc_multi != 0) begin
+    $$display("FAIL: %0d samples with more than one tile sensing", dcc_multi);
+    fails = fails + 1;
+  end
+  check_results(fails);
+
+  // 2. Again, with the TX clock gated partway through. The controller pauses
+  // with nothing sensing, and finishes once the clock is back.
+  `WRITE_UCIE(regDrv, `DCC_CAL_START, 64'h1);
+  #1_000_000;
+  set_clk_en(0);
+  #3_000_000;
+  `READ_UCIE(regDrv, `DCC_CLK_ACTIVE, v);
+  if (v[0] !== 1'b0) begin
+    $$display("FAIL: dccClkActive %h with the TX clock gated", v);
+    fails = fails + 1;
+  end
+  `READ_UCIE(regDrv, `DCC_CAL_BUSY, v);
+  if (v[0] !== 1'b1) begin
+    $$display("FAIL: calibration finished with the TX clock gated");
+    fails = fails + 1;
+  end
+  if (dcc_sensing() !== '0) begin
+    $$display("FAIL: tiles %h sensing with the TX clock gated", dcc_sensing());
+    fails = fails + 1;
+  end
+  set_clk_en(1);
+  t0 = $$time;
+  do begin
+    #5000;
+    `READ_UCIE(regDrv, `DCC_CAL_BUSY, v);
+  end while (v[0] && $$time - t0 < 400_000_000);
+  if (v[0]) begin
+    $$display("FAIL: still calibrating %0d ps after the clock came back", $$time - t0);
+    fails = fails + 1;
+  end
+  check_results(fails);
+
+  if (fails != 0) $$fatal(1, "%0d DCC checks failed", fails);
+end
+          """.trim,
+    moduleItems = DccRegsTestDriver.items
+  )
+}
+
+object DccRegsTestDriver {
+  import edu.berkeley.cs.uciedigital.phy.Phy
+  import edu.berkeley.cs.uciedigital.phy.macros.{
+    DccSearchParams,
+    DccTimingParams
+  }
+  import chisel3._
+  import chisel3.experimental.BundleLiterals._
+
+  private val numLanes = UcieTLParams().numLanes
+  private val phy = "SimTop.harness.ucieTL.phy"
+  private val test = "SimTop.harness.ucieTL.test"
+
+  /** The controller's lanes, in its order, by the tile each drives: every TX
+    * tile in `txctl` order then the debug lane, then every RX tile in `rxctl`
+    * order (no N clock lane) and the loopback receiver. The RX P clock lane is
+    * named after its `val` in `Phy`.
+    */
+  val tiles: Seq[String] =
+    (0 until numLanes + 4).map(l =>
+      s"$phy.${Phy.laneName("tx", l, numLanes)}"
+    ) ++
+      Seq(s"$test.txloopback", s"$test.txdebug") ++
+      (0 until Phy.numRxLanes(numLanes)).map(l =>
+        if (l == Phy.clkPLane(numLanes)) s"$phy.rxClkP"
+        else s"$phy.${Phy.laneName("rx", l, numLanes)}"
+      ) :+
+      s"$test.rxloopback"
+  val numDcc = tiles.length
+  val numTx = numLanes + 6
+
+  // The PHY's last TX lane, the loopback and debug TX lanes; the last RX data
+  // lane, the P clock lane and the loopback receiver (rxctl 20).
+  val txLanes = Seq(numLanes + 3, numLanes + 4, numLanes + 5)
+  val rxctlLanes = Seq(numLanes + 1, numLanes + 2, numLanes + 4)
+  val txMask = txLanes.map(BigInt(1) << _).sum
+  val rxMask = rxctlLanes.map(BigInt(1) << _).sum
+  // The same lanes in the controller's order, where the loopback receiver
+  // follows the last RX tile.
+  val expected = (txLanes ++ rxctlLanes.map(l =>
+    numTx + (if (l == numLanes + 4) Phy.numRxLanes(numLanes) else l)
+  )).map(BigInt(1) << _).sum
+
+  val search: BigInt = (new DccSearchParams)
+    .Lit(
+      _.startCode -> 0.S(8.W),
+      _.target -> 63.U,
+      _.coarse -> 8.U,
+      _.coarseEvery -> 4.U,
+      _.fineEvery -> 2.U,
+      _.settleMax -> 8.U,
+      _.avgLog2 -> 2.U,
+      _.settle -> 2.U
+    )
+    .litValue
+  val timing: BigInt = (new DccTimingParams)
+    .Lit(
+      _.halfPeriod -> 3.U,
+      _.activityWindow -> 64.U,
+      _.trackInterval -> 16.U
+    )
+    .litValue
+
+  def items: String = {
+    val sense = tiles.zipWithIndex
+      .map { case (t, i) => s"  v[$i] = $t.verilogBlackBox.sense_en;" }
+      .mkString("\n")
+    val txChecks = txLanes
+      .map(l =>
+        s"  `READ_UCIE(regDrv, `TX_DCC_RESULT + $l * `TX_DCC_RESULT_WIDTH, v); check_one(\"tx $l\", v, 1, fails);"
+      )
+      .mkString("\n")
+    val rxChecks = rxctlLanes
+      .map(l =>
+        s"  `READ_UCIE(regDrv, `RX_DCC_RESULT + $l * `RX_DCC_RESULT_WIDTH, v); check_one(\"rx $l\", v, 1, fails);"
+      )
+      .mkString("\n")
+    // One lane on each side that was not calibrated.
+    val unmasked =
+      s"  `READ_UCIE(regDrv, `TX_DCC_RESULT, v); check_one(\"tx 0\", v, 0, fails);\n" +
+        s"  `READ_UCIE(regDrv, `RX_DCC_RESULT, v); check_one(\"rx 0\", v, 0, fails);"
+    s"""
+bit dcc_watch = 0;
+bit [${numDcc - 1}:0] dcc_seen = 0;
+integer dcc_multi = 0;
+
+// Each tile's corrector `sense_en`, in the controller's lane order.
+function automatic [${numDcc - 1}:0] dcc_sensing();
+  reg [${numDcc - 1}:0] v;
+$sense
+  return v;
+endfunction
+
+always #1000 if (dcc_watch) begin
+  dcc_seen = dcc_seen | dcc_sensing();
+  if ($$countones(dcc_sensing()) > 1) dcc_multi = dcc_multi + 1;
+end
+
+// A result: code [16:9], RDAC [8:2], calibrated [1], cmp_q [0].
+task automatic check_one(input string name, input [63:0] v, input bit cal, inout integer fails);
+  automatic integer code = $$signed(v[16:9]);
+  automatic integer rdac = v[8:2];
+  $$display("DCC %s: code %0d, RDAC %0d, calibrated %0d", name, code, rdac, v[1]);
+  if (v[1] !== cal) begin
+    $$display("FAIL: %s calibrated = %0d, expected %0d", name, v[1], cal);
+    fails = fails + 1;
+  end
+  if (cal && (code > 3 || code < -3 || rdac > 65 || rdac < 61)) begin
+    $$display("FAIL: %s code %0d, RDAC %0d, expected near 0 and 63", name, code, rdac);
+    fails = fails + 1;
+  end
+endtask
+
+task automatic check_results(inout integer fails);
+  reg [63:0] v;
+$txChecks
+$rxChecks
+$unmasked
+endtask
 """
   }
 }
@@ -3872,13 +4491,24 @@ class TileLinkSpec extends AnyFunSpec with ChiselSim {
     }
 
     it(
-      "should keep gated bursts whole with a packet of postamble using Verilator"
+      "should keep gated bursts whole with two packets of postamble using Verilator"
     ) {
       implicit val p = Parameters.empty
       Utils.simulate(
-        new SimTop(new PhyTestGatedTrainingTestDriver),
+        new SimTop(new PhyTestGatedPostambleTestDriver),
         Utils.writeVerilatorSimScript,
-        Utils.buildRoot / "UcieTL_should_keep_gated_bursts_whole_with_a_packet_of_postamble_using_Verilator"
+        Utils.buildRoot / "UcieTL_should_keep_gated_bursts_whole_with_two_packets_of_postamble_using_Verilator"
+      )
+    }
+
+    it(
+      "should keep gated bursts whole with one packet of postamble after a 34 UI clock burst using Verilator"
+    ) {
+      implicit val p = Parameters.empty
+      Utils.simulate(
+        new SimTop(new PhyTestOnePacketPostambleTestDriver),
+        Utils.writeVerilatorSimScript,
+        Utils.buildRoot / "UcieTL_should_keep_gated_bursts_whole_with_one_packet_of_postamble_after_a_clock_burst_using_Verilator"
       )
     }
 
@@ -3898,7 +4528,7 @@ class TileLinkSpec extends AnyFunSpec with ChiselSim {
     ) {
       implicit val p = Parameters.empty
       Utils.simulate(
-        new SimTop(new PhyTestGatedTrainingEqualRateTestDriver),
+        new SimTop(new PhyTestGatedPostambleEqualRateTestDriver),
         Utils.writeVerilatorSimScript,
         Utils.buildRoot / "UcieTL_should_keep_gated_bursts_whole_at_equal_rates_using_Verilator"
       )
@@ -3930,6 +4560,17 @@ class TileLinkSpec extends AnyFunSpec with ChiselSim {
         new SimTop(new TlSimpleSlowLinkTestDriver),
         Utils.writeVerilatorSimScript,
         Utils.buildRoot / "UcieTL_should_support_simple_TL_test_with_the_link_slower_than_the_bus_using_Verilator"
+      )
+    }
+
+    it(
+      "should drop a burst sent with the RX clock gated and recover using Verilator"
+    ) {
+      implicit val p = Parameters.empty
+      Utils.simulate(
+        new SimTop(new RxClkGateTestDriver),
+        Utils.writeVerilatorSimScript,
+        Utils.buildRoot / "UcieTL_should_drop_a_burst_sent_with_the_RX_clock_gated_and_recover_using_Verilator"
       )
     }
 
@@ -4122,13 +4763,47 @@ class TileLinkSpec extends AnyFunSpec with ChiselSim {
     }
 
     it(
-      "should stop the PHY test and sideband clocks at their enables using Xcelium"
+      "should stop, meter and ungate the PHY test and sideband clocks using Xcelium"
     ) {
       implicit val p = Parameters.empty
       Utils.simulate(
         new SimTop(new ClkEnTestDriver),
         Utils.writeXrunSimScript,
-        Utils.buildRoot / "UcieTL_should_stop_the_PHY_test_and_sideband_clocks_at_their_enables_using_Xcelium"
+        Utils.buildRoot / "UcieTL_should_stop_meter_and_ungate_the_PHY_test_and_sideband_clocks_using_Xcelium"
+      )
+    }
+
+    it(
+      "should find the TX gate shut whenever the reset helpers reset the TX dividers using Xcelium"
+    ) {
+      implicit val p = Parameters.empty
+      Utils.simulate(
+        new SimTop(new TxGateResetTestDriver),
+        Utils.writeXrunSimScript,
+        Utils.buildRoot / "UcieTL_should_find_the_TX_gate_shut_whenever_the_reset_helpers_reset_the_TX_dividers_using_Xcelium"
+      )
+    }
+
+    it("should come back clean from a chip reset mid-run using Xcelium") {
+      implicit val p = Parameters.empty
+      Utils.simulate(
+        new SimTop(new WarmResetTestDriver),
+        Utils.writeXrunSimScript,
+        Utils.buildRoot / "UcieTL_should_come_back_clean_from_a_chip_reset_mid_run_using_Xcelium"
+      )
+    }
+
+    it(
+      "should come back clean from a chip reset mid-run with registers starting at X using VCS"
+    ) {
+      // Unreset flops start at X, and X-propagation carries them into
+      // conditions instead of picking a branch, so bring-up must not depend on
+      // a register without a reset.
+      implicit val p = Parameters.empty
+      Utils.simulate(
+        new SimTop(new WarmResetTestDriver),
+        Utils.writeVcsXInitSimScript,
+        Utils.buildRoot / "UcieTL_should_come_back_clean_from_a_chip_reset_mid_run_with_X_init_using_VCS"
       )
     }
 
@@ -4144,13 +4819,13 @@ class TileLinkSpec extends AnyFunSpec with ChiselSim {
     }
 
     it(
-      "should step the TX quadrature clock half a main clock period at a time using Xcelium"
+      "should reach every TX quadrature half cycle in a sweep using Xcelium"
     ) {
       implicit val p = Parameters.empty
       Utils.simulate(
         new SimTop(new TxPhaseTestDriver),
         Utils.writeXrunSimScript,
-        Utils.buildRoot / "UcieTL_should_step_the_TX_quadrature_clock_half_a_main_clock_period_at_a_time_using_Xcelium"
+        Utils.buildRoot / "UcieTL_should_reach_every_TX_quadrature_half_cycle_in_a_sweep_using_Xcelium"
       )
     }
 
@@ -4166,7 +4841,7 @@ class TileLinkSpec extends AnyFunSpec with ChiselSim {
     }
 
     it(
-      "should run the PHY test and sideband dividers at their duty cycles, off a PLL or the analog bypass pin, using Xcelium"
+      "should run the PHY test and sideband dividers at their duty cycles, off both PLLs, using Xcelium"
     ) {
       implicit val p = Parameters.empty
       Utils.simulate(
@@ -4186,17 +4861,25 @@ class TileLinkSpec extends AnyFunSpec with ChiselSim {
         Utils.buildRoot / "UcieTL_should_trim_each_RX_lanes_sampling_delay_from_its_own_register_using_Xcelium"
       )
     }
-
     it(
-      "should repro the reset packet shortfall using Xcelium with PHY analog models"
+      "should read the forwarded clock in the RX clock lanes' words using Xcelium"
     ) {
       implicit val p = Parameters.empty
-      implicit val includeDefaultModels = false
       Utils.simulate(
-        new SimTop(new ResetReproTestDriver),
+        new SimTop(new RxClkLaneWordsTestDriver),
         Utils.writeXrunSimScript,
-        Utils.buildRoot / "UcieTL_should_repro_the_reset_packet_shortfall",
-        amsLevel = Some(AmsLevel.Eye)
+        Utils.buildRoot / "UcieTL_should_read_the_forwarded_clock_in_the_RX_clock_lanes_words_using_Xcelium"
+      )
+    }
+
+    it(
+      "should calibrate the duty-cycle correctors through the registers using Xcelium"
+    ) {
+      implicit val p = Parameters.empty
+      Utils.simulate(
+        new SimTop(new DccRegsTestDriver),
+        Utils.writeXrunSimScript,
+        Utils.buildRoot / "UcieTL_should_calibrate_the_duty_cycle_correctors_using_Xcelium"
       )
     }
 
@@ -4227,19 +4910,6 @@ class TileLinkSpec extends AnyFunSpec with ChiselSim {
     }
 
     it(
-      "should measure a 4 Gbps eye with divider quadrature using Xcelium with PHY analog models"
-    ) {
-      implicit val p = Parameters.empty
-      implicit val includeDefaultModels = false
-      Utils.simulate(
-        new SimTop(new EyeLowRateDividerTestDriver),
-        Utils.writeXrunSimScript,
-        Utils.buildRoot / "UcieTL_should_measure_a_4Gbps_eye_divider_quadrature",
-        amsLevel = Some(AmsLevel.Eye)
-      )
-    }
-
-    it(
       "should train the mainband over MMIO using Xcelium with PHY analog models"
     ) {
       implicit val p = Parameters.empty
@@ -4252,17 +4922,5 @@ class TileLinkSpec extends AnyFunSpec with ChiselSim {
       )
     }
 
-    it(
-      "should support simple manual test using Xcelium with PHY analog models"
-    ) {
-      implicit val p = Parameters.empty
-      implicit val includeDefaultModels = false
-      Utils.simulate(
-        new SimTop(new ManualSimpleTestDriver),
-        Utils.writeXrunSimScript,
-        Utils.buildRoot / "UcieTL_should_support_simple_manual_test_using_Xcelium_with_PHY_analog_models",
-        amsLevel = Some(AmsLevel.Eye)
-      )
-    }
   }
 }

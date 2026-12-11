@@ -31,6 +31,7 @@ import edu.berkeley.cs.uciedigital.phytest.{
 }
 import edu.berkeley.cs.uciedigital.phy.macros.{
   PadDriverCtlIO,
+  RxDataLane,
   TxLane,
   TxLaneCtlIO
 }
@@ -288,6 +289,11 @@ object Codegen {
   // clock delay, which is enough to get a lane transmitting during bring-up.
   val enableTxCtl: BigInt = TxLaneCtlIO.full.litValue
 
+  // Every RX termination leg (`RES_ON`) on, for `setup_ucie`. Which legs the
+  // channel wants is an analog question; this terminates, so an undriven line
+  // reads 0 rather than floating.
+  val rxTermination: BigInt = (BigInt(1) << RxDataLane.TerminationBits) - 1
+
   /** Position of `name`'s lowest control bit in the packed `TxLaneCtlIO` word,
     * from `one`, which sets only that bit. Read off the Chisel type so a new
     * control bit cannot silently move it.
@@ -327,18 +333,31 @@ object Codegen {
   val txCtlEnnEqLsb: BigInt =
     txCtlLsb("ENN_EQ", TxLaneCtlIO.raw(0, 0, 0, 1, 0))
 
-  /** The Iris harness's centred global delay on the quadrature clock: a quarter
-    * of the TX clock period, which centres the forwarded clock in the data eye.
-    * Tests set it before gating the clock or handing the link to the UCIe
-    * controller; on silicon, bring-up uses the code it trained.
+  /** The Iris harness's centred global delay on the quadrature clock, set with
+    * [[digitalClkGateEdgeSel]]: the forwarded clock samples each UI half a UI
+    * in, and the first edge after a park samples a burst's first UI. Tests set
+    * both before gating the clock or handing the link to the UCIe controller;
+    * on silicon, bring-up uses the code it trained.
     *
     * Sized for the reset clocking: main clock on the 8 GHz bypass pin, TX
-    * division /1, so a 125 ps period. The behavioral delay line is a fixed
-    * offset plus under 2 ps per tap. At 51 taps, TxClkQ trails TxClk by a
-    * quarter period, modulo the period. A part brought up at a different rate
-    * needs its own value.
+    * division /1, so a 125 ps period and a 62.5 ps UI. The behavioral delay
+    * line is 825 ps plus 1.6 ps per tap and inverts, which adds half a period,
+    * so at 46 taps TxClkQ trails TxClk by 86 ps, modulo the period. With the
+    * edge select, each forwarded clock edge then leaves 39 ps ahead of its UI.
+    * The RX tile clocks its samplers 70 ps after its clock pin (its delay line
+    * at 0 taps, then its clock buffers), so the edge samples the UI 31 ps in. A
+    * part brought up at a different rate needs its own value.
     */
-  val digitalGlobalDelayTaps: Int = 51
+  val digitalGlobalDelayTaps: Int = 46
+
+  /** `clkGateEdgeSel` for [[digitalGlobalDelayTaps]]. With TxClkQ over half a
+    * period behind TxClk, 1 starts each TxClkQ pulse with the TxClk pulse after
+    * it rather than the one before. At 0 the forwarded clock trails the data by
+    * 86 ps, and the first edge after a park samples a burst's third UI. The
+    * behavioral gate has no races, so the bring-up guide's rule for picking
+    * this on silicon (section 1.2) does not apply here.
+    */
+  val digitalClkGateEdgeSel: Int = 1
 
   /** Seed for both ends of a training run's LFSRs.
     *
@@ -426,10 +445,8 @@ object Codegen {
   val trainLocalCodes: Int = 16
   val trainLocalStep: Int = 2
 
-  /** Reference codes to sweep: `trainVrefCodes` steps of `trainVrefStep` up the
-    * ladder. `rxctl_<lane>_vrefSel` is 7 bits against an 8 bit ladder, so
-    * software reaches only the bottom half of the supply. That is where the
-    * receiver's swing is, because the driver and far termination divide it.
+  /** Front-end DAC codes to sweep: `trainVrefCodes` steps of `trainVrefStep` up
+    * `rxctl_<lane>_vref`, the bottom half of its 8-bit range.
     */
   val trainVrefCodes: Int = 16
   val trainVrefStep: Int = 8
@@ -491,8 +508,9 @@ object Codegen {
 
   /** Forwarded clock postamble that `setup_ucie_digital` sets for the
     * controller, which shares PhyTest's gating registers. Two packets deliver a
-    * burst's last word at any RX word alignment, untrained. One packet does so
-    * only at some alignments (`ucie/docs/phytest_bringup.md`, section 8).
+    * burst's last word at any RX word alignment. One packet does so only when
+    * the burst ends at the end of an RX word, as after the clock burst in
+    * `ucie/docs/phytest_bringup.md`, section 8.3.
     */
   val controllerClkPostambleUi: Int = 2 * Phy.SerdesRatio
 
@@ -568,8 +586,7 @@ object Codegen {
 
     for (lane <- 0 until ucieParams.numLanes + 4) {
       reqs += write(s"txctl_${lane}_tile", enableTxCtl)
-      reqs += write(s"rxctl_${lane}_zen", 1)
-      reqs += write(s"rxctl_${lane}_zctl", 0)
+      reqs += write(s"rxctl_${lane}_resOn", rxTermination)
     }
 
     reqs += write("txClkP", defaultClkP)
@@ -868,6 +885,7 @@ class Codegen(f: Formatter, params: UcieTLParams = Codegen.ucieParams) {
         ("bandModeTl", BandMode.tl.litValue),
         ("rxStartModeValid", RxStartMode.valid.litValue),
         ("rxStartModeImmediate", RxStartMode.immediate.litValue),
+        ("rxStartModeClkRepair", RxStartMode.clkRepair.litValue),
         ("captureModeFirst", CaptureMode.first.litValue),
         ("captureModeError", CaptureMode.error.litValue),
         ("defaultClkP", Codegen.defaultClkP),
@@ -876,6 +894,7 @@ class Codegen(f: Formatter, params: UcieTLParams = Codegen.ucieParams) {
         ("defaultTrack", Codegen.defaultTrack),
         ("enableDriverCtl", Codegen.enableDriverCtl),
         ("enableTxCtl", Codegen.enableTxCtl),
+        ("rxTermination", Codegen.rxTermination),
         ("disableDriverCtl", PadDriverCtlIO.off.litValue),
         ("disableTxCtl", TxLaneCtlIO.off.litValue),
         ("txCtlDelayMask", Codegen.txCtlDelayMask),
@@ -893,11 +912,16 @@ class Codegen(f: Formatter, params: UcieTLParams = Codegen.ucieParams) {
         ("trainScoreLanes", BigInt(Codegen.trainScoreLanes(params.numLanes))),
         // The layout of every per-lane PhyTest vector (seeds, error counts,
         // `txInjectLane`, `rxDataLane`): the data lanes, then valid, track
-        // and the loopback lane.
+        // and the loopback lane. Then the P clock lane's slot in the pattern
+        // and capture SRAMs (`txDataLaneGroup`, `rxDataLane`).
         ("numTestLanes", BigInt(PhyTest.numTestLanes(params.numLanes))),
         ("validLane", BigInt(PhyTest.validLane(params.numLanes))),
         ("trackLane", BigInt(PhyTest.trackLane(params.numLanes))),
         ("loopbackLane", BigInt(PhyTest.loopbackLane(params.numLanes))),
+        (
+          "clkPSramLane",
+          BigInt(PhyTest.clkPSramLane(params.numLanes))
+        ),
         // `txValidLaneSel`/`rxValidLaneSel` codes for valid where it belongs
         // and for valid moved onto track.
         (
@@ -1103,6 +1127,37 @@ class Codegen(f: Formatter, params: UcieTLParams = Codegen.ucieParams) {
     )
   }
 
+  /** Waits until the TX clock gate has taken a new `clkEn`.
+    *
+    * The gate takes its enable through flops on TxClk, so a change lands only
+    * after TX clock edges. `ucieRst` and `txDividerRst` stop TxClk at /2 and
+    * /4. If one lands while a shut is still on its way, the gate stays open.
+    * TxClk then restarts through it just as the lane dividers leave reset, and
+    * the lanes can end up a UI apart. So the reset helpers shut the gate and
+    * wait here first.
+    *
+    * Waits `clkCfgGateDwell` chip cycles, as an apply does. C has no timer, so
+    * it reads a register that many times. Each read takes at least a chip
+    * cycle.
+    */
+  def formatWaitTxGateFn(): String = {
+    val body = new StringBuilder
+    body.append(f.formatDeclare("dwell"))
+    body.append(f.formatDeclare("i"))
+    val dwellReg = f.formatConstantRef("clkCfgGateDwell")
+    body.append(
+      f.formatReadReg("regDrv", "dwell", dwellReg, declareVar = false)
+    )
+    body.append(f.formatAssign("i", f.formatLong(0)))
+    val loop = new StringBuilder
+    loop.append(
+      f.formatReadReg("regDrv", "dwell", dwellReg, declareVar = false)
+    )
+    loop.append(f.formatAssign("i", s"i + ${f.formatLong(1)}"))
+    body.append(f.formatWhileLoop("i < dwell", loop.toString))
+    f.formatFn("wait_tx_gate", body.toString)
+  }
+
   /** Restarts every clock divider, global and per tile, in both directions.
     *
     * `txDividerRst` and `rxDividerRst` are separate registers so each direction
@@ -1114,13 +1169,28 @@ class Codegen(f: Formatter, params: UcieTLParams = Codegen.ucieParams) {
     * only in loopback.) The tile dividers take the reset with no clock, then
     * all restart on the first edge after the clocks return. That puts them in a
     * known phase with each other.
+    *
+    * It shuts the TX gate and waits for it first (see `wait_tx_gate`), then
+    * puts `clkEn` back as it was.
     */
   def formatResetDividersFn(): String = {
     val body = new StringBuilder
+    body.append(f.formatDeclare("en"))
+    body.append(
+      f.formatReadReg(
+        "regDrv",
+        "en",
+        f.formatConstantRef("clkEn"),
+        declareVar = false
+      )
+    )
+    body.append(f.formatFnCall("set_clk_en", args = Seq(f.formatLong(0))))
+    body.append(f.formatFnCall("wait_tx_gate"))
     body.append(formatWriteNamedReg("txDividerRst", f.formatLong(1)))
     body.append(formatWriteNamedReg("rxDividerRst", f.formatLong(1)))
     body.append(formatWriteNamedReg("txDividerRst", f.formatLong(0)))
     body.append(formatWriteNamedReg("rxDividerRst", f.formatLong(0)))
+    body.append(f.formatFnCall("set_clk_en", args = Seq("en")))
     f.formatFn("reset_dividers", body.toString)
   }
 
@@ -1134,8 +1204,8 @@ class Codegen(f: Formatter, params: UcieTLParams = Codegen.ucieParams) {
     *
     * The PHY test and TX sideband clocks are not in the table; they keep the
     * rate their own registers set, whatever training picks. The PLL enables
-    * apply to the whole part, but an entry cannot turn off a PLL that either of
-    * those clocks divides: the clock register block keeps it running.
+    * apply to the whole part. An entry that turns off a PLL either of those
+    * clocks divides stops that clock, behind its gate.
     *
     * Fields are packed as the bundle declares them, most significant first:
     * UCIe main clock select, TX division, then the PLL8, PLL12, and X2
@@ -1279,11 +1349,30 @@ class Codegen(f: Formatter, params: UcieTLParams = Codegen.ucieParams) {
     *
     * It also resets everything in `UcieTLRegs`, so call it before configuring
     * that block, not after.
+    *
+    * It shuts the TX gate and waits for it before the reset (see
+    * `wait_tx_gate`). After it, it resets the TX dividers again behind the shut
+    * gate, then puts `clkEn` back as it was.
     */
   def formatResetUcieFn(): String = {
     val body = new StringBuilder
+    body.append(f.formatDeclare("en"))
+    body.append(
+      f.formatReadReg(
+        "regDrv",
+        "en",
+        f.formatConstantRef("clkEn"),
+        declareVar = false
+      )
+    )
+    body.append(f.formatFnCall("set_clk_en", args = Seq(f.formatLong(0))))
+    body.append(f.formatFnCall("wait_tx_gate"))
     body.append(formatWriteNamedReg("ucieRst", f.formatLong(1)))
     body.append(formatWriteNamedReg("ucieRst", f.formatLong(0)))
+    body.append(f.formatFnCall("wait_tx_gate"))
+    body.append(formatWriteNamedReg("txDividerRst", f.formatLong(1)))
+    body.append(formatWriteNamedReg("txDividerRst", f.formatLong(0)))
+    body.append(f.formatFnCall("set_clk_en", args = Seq("en")))
     f.formatFn("reset_ucie", body.toString)
   }
 
@@ -1345,9 +1434,13 @@ class Codegen(f: Formatter, params: UcieTLParams = Codegen.ucieParams) {
     * than the line, so get a low rate from a larger division, not a slower main
     * clock.
     *
-    * Then applies, which closes the TX clock gate, moves the phase, restarts
-    * the TX dividers, and opens the gate. In manual mode the phase takes effect
-    * at once, and the caller must gate the clock around it.
+    * Then applies, which closes the TX clock gate, moves the phase, and opens
+    * the gate. In manual mode the phase takes effect at once, and the caller
+    * must gate the clock around it.
+    *
+    * The main clock dividers have no reset, so the lead is the code give or
+    * take whole main clock periods, and changing the code's low bit can slip it
+    * one more. To sweep, visit the even codes, then the odd.
     */
   def formatSetTxPhaseFn(): String = {
     val body = new StringBuilder
@@ -1360,10 +1453,9 @@ class Codegen(f: Formatter, params: UcieTLParams = Codegen.ucieParams) {
     )
   }
 
-  /** Points the PHY test clock at PLL8 (`phytest_src` 0), PLL12 (1) or the
-    * analog bypass pin (2), divided, and turns on the PLL it divides. No other
-    * PLL is touched, so a clock on another PLL needs that PLL enabled by its
-    * own write.
+  /** Points the PHY test clock at PLL8 (`phytest_src` 0) or PLL12 (1), divided,
+    * and turns on the PLL it divides. No other PLL is touched, so a clock on
+    * another PLL needs that PLL enabled by its own write.
     *
     * One apply sets the PLL, source, ratio and switch. It keeps the PHY test
     * clock gated until that PLL locks, so the PHY test domain sees one clean
@@ -1397,12 +1489,11 @@ class Codegen(f: Formatter, params: UcieTLParams = Codegen.ucieParams) {
     )
   }
 
-  /** Stops or starts the recovered RX forwarded clock at the RX clock lanes.
-    * Off out of reset, like `clkEn`, so every sequence that receives turns it
-    * on.
+  /** Stops or starts the RX clock at the RX clock gate. Off out of reset, like
+    * `clkEn`, so every sequence that receives turns it on.
     *
-    * The gate is in the clock lanes, before the RX clock tree, so turning it
-    * off stops the clock to every RX data lane. Everything on the RX divided
+    * The gate is after the RX clock mux, before the RX clock tree, so turning
+    * it off stops the clock to every RX lane. Everything on the RX divided
     * clock also stops, including the reset synchronizer and the PHY side of the
     * async queue. The receiver should be idle, not mid-burst, while it is off.
     */
@@ -1450,7 +1541,8 @@ class Codegen(f: Formatter, params: UcieTLParams = Codegen.ucieParams) {
     * behind its clock tree replica, so it moves this lane's sampling point in
     * the UI and no other lane's. More taps delay the data relative to the
     * clock, so the lane samples earlier in the UI. `Dctrl` is thermometer
-    * coded. The clock lanes have no delay line and ignore it.
+    * coded. On a clock lane it moves only that lane's own deserializer, not the
+    * clock it taps for the other lanes.
     */
   def formatSetRxDelayFn(): String = {
     val body = new StringBuilder
@@ -1472,13 +1564,13 @@ class Codegen(f: Formatter, params: UcieTLParams = Codegen.ucieParams) {
     )
   }
 
-  /** Sets one lane's slicing reference, as a code up the tile's ladder. */
+  /** Sets one lane's front-end DAC code (`VREF`). */
   def formatSetRxVrefFn(): String = {
     val body = new StringBuilder
     body.append(
       f.formatFnCall(
         "write_rxctl",
-        args = Seq("lane", f.formatConstantRef("rxctlVrefSelOfs"), "code")
+        args = Seq("lane", f.formatConstantRef("rxctlVrefOfs"), "code")
       )
     )
     f.formatFn(
@@ -1715,8 +1807,7 @@ class Codegen(f: Formatter, params: UcieTLParams = Codegen.ucieParams) {
       }
       for (
         case (ofs, value) <- Seq(
-          ("Zen", f.formatLong(1)),
-          ("Zctl", f.formatLong(0))
+          ("ResOn", f.formatConstantRef("rxTermination"))
         )
       ) {
         loopBody.append(
@@ -1938,14 +2029,12 @@ class Codegen(f: Formatter, params: UcieTLParams = Codegen.ucieParams) {
     }
 
     {
-      // RX needs only data+valid+track (Phy.numRxDataLanes). Its clkP/clkN
-      // lanes recover a clock instead of deserializing a word, so they need
-      // no receiver enable.
+      // RX: data+valid+track (Phy.numRxDataLanes), the lanes whose words the
+      // controller reads. The clock lanes keep what the caller set.
       val rxLoopBody = new StringBuilder
       for (
         case (ofs, value) <- Seq(
-          ("Zen", f.formatLong(1)),
-          ("Zctl", f.formatLong(0))
+          ("ResOn", f.formatConstantRef("rxTermination"))
         )
       ) {
         rxLoopBody.append(
@@ -2557,6 +2646,7 @@ class Codegen(f: Formatter, params: UcieTLParams = Codegen.ucieParams) {
     sb.append(formatWriteTxctlFn())
     sb.append(formatWriteRxctlFn())
     sb.append(formatSetClkEnFn())
+    sb.append(formatWaitTxGateFn())
     sb.append(formatSetRateCfgFn())
     sb.append(formatSetFreqSelAutoFn())
     sb.append(formatSetClkManualFn())
@@ -2653,6 +2743,7 @@ object GenUcieHeader {
     sb.append(cg.formatWriteRxctlFn())
     sb.append("\n")
     sb.append(cg.formatSetClkEnFn())
+    sb.append(cg.formatWaitTxGateFn())
     sb.append(cg.formatSetRateCfgFn())
     sb.append(cg.formatSetFreqSelAutoFn())
     sb.append(cg.formatSetClkManualFn())

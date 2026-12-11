@@ -103,15 +103,14 @@ txdata_tile txclkn_tile(.intf(intf.txclkn), .D2D_TX(txclkn_bump));
 txdata_tile txval_tile(.intf(intf.txval), .D2D_TX(txval_bump));
 txdata_tile txtrk_tile(.intf(intf.txtrk), .D2D_TX(txtrk_bump));
 
-// The recovered clock, past the clock lane's gate, fans out to the data lanes,
-// whose clock tree replicas match this delay on their data.
+// The recovered clock fans out to the data lanes, whose clock tree replicas
+// match this delay on their data.
 wire [`LANES-1:0] rxclk_dist_sed;
-wire rxclk_gated = intf.rxclkp.clkout;
 clocking_distribution_model #(
     .propagation_delay_mu(`CLK_DIST_DELAY_MU),
     .propagation_delay_sigma(`CLK_DIST_DELAY_SIGMA)
 )   clk_dist_inst_rx(
-    .clk_in(rxclk_gated),
+    .clk_in(intf.rxclkp.clkout),
     .clk_out(rxclk_dist_sed)
 );
 
@@ -130,13 +129,12 @@ rxdata_tile rxtrk_tile(.intf(intf.rxtrk), .din(rxtrk_bump));
 endmodule
 
 module phy_tb;
-    // Every lane in the digital PHY has a bit shuffler between the digital word
-    // and its tile -- in front of the serializer on TX, behind the deserializer
-    // on RX -- and both reset to the permutation that cancels the tile's serdes
-    // tree. See `Shuffler` and `Phy.treeBitOrder` in `phy/Phy.scala`.
+    // The delivered tiles send and receive in plain order, bit 0 first, so the
+    // digital PHY's shufflers reset to identity and the shims in `tx.sv` and
+    // `rx.sv` cancel the model's serdes trees with `shuffle`.
     //
-    // This bench wires the tiles up directly, with no digital PHY in between,
-    // so it stands in for those shufflers itself with `shuffle` out of
+    // This bench wires the tile models up directly, with no shims in between,
+    // so it cancels the trees itself with `shuffle` out of
     // `ucie_serdes_order`. Everything below is written in the order it should
     // appear ON THE WIRE and passed through `shuffle`, and `dout` is brought
     // back through `shuffle` before it is checked.
@@ -165,8 +163,8 @@ module phy_tb;
     // The global delay line's code, as a thermometer code. Nothing in this
     // loopback centres the forwarded clock in the data eye: `phy`'s fixed
     // delay and the RX lanes' clock tree replicas match the distribution on
-    // both sides, but the RX lane's delay line and the deserializer's input
-    // delay are on the data and have no counterpart on the clock, so where
+    // both sides, but the RX lane's delay line on the clock and the
+    // deserializer's input delay on the data have no counterpart, so where
     // the sampling edge lands is left over from those. It lands inside the eye
     // for some models and on the edge for others, so the bench sweeps this
     // code over a UI and settles in the middle of the longest run of codes
@@ -362,11 +360,6 @@ module phy_tb;
     assign intf.txtrk.ENP_EQ = {`TX_DRIVER_EQ_SEGMENTS{1'b1}};
     assign intf.txtrk.ENN_EQ = 0;
     assign intf.txtrk.Dctrl = 0;
-
-    // Both recovered clocks' gates open, as `rxClkEn` = 1 sets them. Shut, the
-    // clock lane hands the distribution, and so every data lane, no clock.
-    assign intf.rxclkp.clk_gate_en = 1;
-    assign intf.rxclkn.clk_gate_en = 1;
 
     assign intf.rxclkp.vdd = vdd;
     assign intf.rxclkp.vss = vss;
