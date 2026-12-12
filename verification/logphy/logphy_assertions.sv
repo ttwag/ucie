@@ -382,6 +382,6 @@ module rdi_clock_wake_handshake_checker (
 
   // §10.1.3.1 and §10.1.3.2, Rule 3
   assert_ack_release :
-  assert property (@(posedge clk) disable iff (reset) $fell(ack) |-> !req)
+      assert property (@(posedge clk) disable iff (reset) $fell(ack) |-> !req && !$past(req))
   else $fatal(1, "%m: ack fell before req was released");
 endmodule
